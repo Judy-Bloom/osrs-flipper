@@ -185,7 +185,7 @@ def cmd_sell(cfg: Config, args) -> None:
                                         slot_index=args.slot,
                                         confirm=args.confirm,
                                         item_id=args.item_id,
-                                        sell_all=args.all)
+                                        sell_all=not args.typed_qty)
         print(f"final state={state.value}")
     finally:
         client.close()
@@ -257,7 +257,8 @@ def main() -> None:
     p.add_argument("--slot", type=int, choices=range(3), default=0, help="direct sell lets GE choose the slot")
     p.add_argument("--confirm", action="store_true", help="actually click Confirm (default: stop before it)")
     p.add_argument("--item-id", type=int, default=None, help="wiki item id, for ledger offer log")
-    p.add_argument("--all", action="store_true", help="click the All button for full-stack qty instead of typing --qty")
+    p.add_argument("--all", action="store_true", help="full-stack qty via the All button (now the default; kept for compatibility)")
+    p.add_argument("--typed-qty", action="store_true", help="type --qty instead of clicking All (exact partial quantities only)")
     p = sub.add_parser("flip")
     p.add_argument("--item-id", type=int, required=True)
     p.add_argument("--qty", type=int, required=True)

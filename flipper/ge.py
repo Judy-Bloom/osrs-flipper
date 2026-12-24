@@ -1050,11 +1050,15 @@ class GEClient:
                          slot_index: int = 0, confirm: bool = False,
                          item_id: int | None = None,
                          direct: bool = True,
-                         sell_all: bool = False) -> State:
+                         sell_all: bool = True) -> State:
         """Drive: (direct) click inventory item on the GE slot list -> sell
         setup with item pre-selected (qty defaults to full stack), or
         (direct=False) slot sell icon -> setup -> click inventory item.
-        Then qty/price -> (optionally) Confirm. Verified live 2026-12-23:
+        Quantity defaults to the setup's All button (the game already
+        defaults qty to the full stack - typing it only adds digit-drop
+        risk; owner correction 2026-12-24). sell_all=False types an exact
+        partial quantity instead. Either way the qty field is verified
+        against `quantity` before Confirm. Verified live 2026-12-23:
         both paths trigger the Offer action; untradeable items are rejected
         by the game with setup unchanged. Stops before Confirm unless
         confirm=True. NOTE: in direct mode the game picks the slot."""
@@ -1235,7 +1239,8 @@ class GEClient:
         result["inv_index"] = inv_index
         state = self.setup_sell_offer(inv_index, quantity, sell_price,
                                       slot_index=slot_index, confirm=True,
-                                      item_id=item_id, direct=True)
+                                      item_id=item_id, direct=True,
+                                      sell_all=True)
         if state is not State.GE_OPEN:
             result["error"] = f"sell did not confirm (state={state.value})"
             return result
