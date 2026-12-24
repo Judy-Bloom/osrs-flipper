@@ -77,15 +77,15 @@ class InputController:
         sx, sy = self.position()
         dist = math.hypot(x - sx, y - sy)
         if dist < 25:  # short hop: straight line, a few steps, no wind
-            steps = max(3, int(dist / 8))
+            steps = max(3, int(dist / 14))
             for i in range(1, steps + 1):
                 self.assert_not_panicked()
                 t = i / steps
                 if not self.dry_run:
                     self._move_abs(int(sx + (x - sx) * t), int(sy + (y - sy) * t))
-                    time.sleep(random.uniform(0.004, 0.010) / self.speed)
+                    time.sleep(random.uniform(0.002, 0.005) / self.speed)
             return
-        steps = max(8, int(dist / random.uniform(6, 14) * self.speed))
+        steps = max(8, int(dist / random.uniform(12, 22) * self.speed))
         cx, cy = float(sx), float(sy)
         vx = vy = 0.0
         for i in range(steps):
@@ -101,13 +101,13 @@ class InputController:
                 time.sleep(0.001)
             else:
                 self._move_abs(int(cx), int(cy))
-                time.sleep(random.uniform(0.004, 0.012) / self.speed)
+                time.sleep(random.uniform(0.002, 0.006) / self.speed)
         if not self.dry_run:
             self._move_abs(int(x), int(y))  # exact arrival, no jitter
 
     def click(self, x: int, y: int) -> None:
         self.move_to(x, y)
-        time.sleep(random.uniform(0.05, 0.18) / self.speed)
+        time.sleep(random.uniform(0.03, 0.10) / self.speed)
         if self.dry_run:
             print(f"  [dry-run] click ({x}, {y})")
             return
