@@ -128,7 +128,9 @@ class GEClient:
         cache.parent.mkdir(parents=True, exist_ok=True)
         if not cache.exists():
             try:
-                req = urllib.request.Request(WIKI_IMAGES + icon_file,
+                # canonical wiki paths use underscores for spaces
+                url = WIKI_IMAGES + icon_file.replace(" ", "_")
+                req = urllib.request.Request(url,
                                              headers={"User-Agent": self.cfg.user_agent})
                 cache.write_bytes(urllib.request.urlopen(req, timeout=15).read())
             except Exception as e:
@@ -232,6 +234,18 @@ class GEClient:
             if self.vision.find(crop, "ge_empty_slot", threshold=0.70) is not None:
                 out.append(i)
         return out
+
+    def slot_progress(self, frame: np.ndarray, slot_index: int) -> float:
+        """0..1 fill fraction of a slot's progress bar (green pixels).
+        Bar interior measured: x=83+205*col w=177, y=333+207*row h=16."""
+        col, row = slot_index % 4, slot_index // 4
+        x0, y0 = 83 + 205 * col, 333 + 207 * row
+        crop = frame[y0:y0 + 16, x0:x0 + 177].astype(np.int16)
+        if crop.size == 0:
+            return 0.0
+        b, g, r = crop[:, :, 0], crop[:, :, 1], crop[:, :, 2]
+        green = (g > 90) & ((g - r) > 40) & ((g - b) > 40)
+        return float(green.mean())
 
     def view_offer(self, slot_index: int) -> State:
         """GE slots -> click slot panel -> offer-status view."""
@@ -411,6 +425,119 @@ class GEClient:
         self.click_frame(*OFFER_COINS_BOX)
         time.sleep(1.0 if not self.input.dry_run else 0.0)
         return self.detect(self.capture.grab())[0] if not self.input.dry_run else state
+
+    def occupied_inventory_cells(self, frame: np.ndarray) -> set[int]:
+        """Inventory slot indices with a sprite, by background-distance
+        components in the inventory panel mapped to the measured lattice."""
+        x0, y0, x1, y1 = 985, 405, 1290, 845
+        roi = frame[y0:y1, x0:x1].astype(np.int16)
+        bg = np.array(frame[600, 1150], dtype=np.int16)  # empty panel sample
+        mask = (np.abs(roi - bg).max(axis=2) > 45).astype(np.uint8)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+        n, _labels, stats, cents = cv2.connectedComponentsWithStats(mask, connectivity=8)
+        out: set[int] = set()
+        for i in range(1, n):
+            _x, _y, w, h, area = stats[i]
+            # sprites (+count text) are <~110x90px; the panel border/pillars
+            # form one huge component that must not map to a cell
+            if area < 600 or area > 3500 or w > 110 or h > 90:
+                continue
+            cx, cy = x0 + cents[i][0], y0 + cents[i][1]
+            col = round((cx - INV_ORIGIN[0]) / INV_COL_PITCH)
+            row = round((cy - INV_ORIGIN[1]) / INV_ROW_PITCH)
+            if 0 <= col < 4 and 0 <= row < 7 and \
+                    abs(cx - (INV_ORIGIN[0] + col * INV_COL_PITCH)) < 40 and \
+                    abs(cy - (INV_ORIGIN[1] + row * INV_ROW_PITCH)) < 35:
+                out.add(row * 4 + col)
+        return out
+
+    def wait_slot_filled(self, slot_index: int, timeout_s: float = 600.0,
+                         poll_s: float = 20.0) -> bool:
+        """Poll slot_progress until the bar is (nearly) full."""
+        assert self.capture
+        if self.input.dry_run:
+            print(f"  [dry-run] would wait for slot {slot_index} to fill")
+            return False
+        deadline = time.time() + timeout_s
+        while time.time() < deadline:
+            self.input.assert_not_panicked()
+            frame = self.capture.grab()
+            if self.detect(frame)[0] is not State.GE_OPEN:
+                time.sleep(2.0)
+                continue
+            p = self.slot_progress(frame, slot_index)
+            print(f"  slot {slot_index} progress={p:.2f}")
+            if p >= 0.99:
+                return True
+            time.sleep(poll_s)
+        print(f"  !! slot {slot_index} did not fill within {timeout_s:.0f}s")
+        return False
+
+    # -- flip cycle ---------------------------------------------------------------
+    def flip_cycle(self, item_name: str, quantity: int, buy_price: int,
+                   sell_price: int, item_id: int | None = None,
+                   icon_file: str | None = None,
+                   slot_index: int | None = None,
+                   fill_timeout_s: float = 1800.0) -> dict:
+        """One supervised flip: buy -> wait fill -> collect to inventory ->
+        locate item -> sell -> wait fill -> collect coins. Aborts (with a
+        summary dict) at the first failed step; never touches the bank."""
+        assert self.capture
+        result: dict = {"item": item_name, "qty": quantity,
+                        "buy_price": buy_price, "sell_price": sell_price}
+        frame = self.capture.grab()
+        if self.detect(frame)[0] is not State.GE_OPEN:
+            result["error"] = "not on GE slot list"
+            return result
+        if slot_index is None:
+            empty = [s for s in self.find_empty_slots(frame) if s in (0, 1, 2)]
+            if not empty:
+                result["error"] = "no usable empty slot (F2P idx 0-2)"
+                return result
+            slot_index = empty[0]
+        result["slot"] = slot_index
+        print(f"flip {item_name} x{quantity} buy@{buy_price} sell@{sell_price} slot={slot_index}")
+        state = self.setup_buy_offer(item_name, quantity, buy_price,
+                                     slot_index=slot_index, confirm=True,
+                                     item_id=item_id, icon_file=icon_file)
+        if self.input.dry_run:
+            result["dry_run"] = True
+            return result
+        if state is not State.GE_OPEN:
+            result["error"] = f"buy did not confirm (state={state.value})"
+            return result
+        if not self.wait_slot_filled(slot_index, timeout_s=fill_timeout_s):
+            result["error"] = "buy did not fill in time"
+            return result
+        before = self.occupied_inventory_cells(self.capture.grab())
+        state = self.collect_offer(slot_index)
+        if state is not State.GE_OPEN:
+            result["error"] = f"collect failed (state={state.value})"
+            return result
+        after = self.occupied_inventory_cells(self.capture.grab())
+        new_cells = after - before
+        if len(new_cells) != 1:
+            result["error"] = f"inventory locate ambiguous (new={sorted(new_cells)})"
+            result["inv_before"], result["inv_after"] = sorted(before), sorted(after)
+            return result
+        inv_index = new_cells.pop()
+        result["inv_index"] = inv_index
+        state = self.setup_sell_offer(inv_index, quantity, sell_price,
+                                      slot_index=slot_index, confirm=True,
+                                      item_id=item_id)
+        if state is not State.GE_OPEN:
+            result["error"] = f"sell did not confirm (state={state.value})"
+            return result
+        if not self.wait_slot_filled(slot_index, timeout_s=fill_timeout_s):
+            result["error"] = "sell did not fill in time (offer left open)"
+            return result
+        state = self.collect_offer_coins(slot_index)
+        if state is State.GE_OFFER:
+            state = self.back()
+        result["final_state"] = state.value
+        tax = min(int(sell_price * 0.02), 5_000_000)
+        result["expected_net"] = quantity * (sell_price - tax - buy_price)
+        return result
 
     def _save_debug(self, frame: np.ndarray, tag: str) -> Path:
         d = Path(self.cfg.debug_dir)

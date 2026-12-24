@@ -39,3 +39,8 @@ Python 3.14 (`py` on Windows). Bot lives in `flipper/`.
 - Ask before adding dependencies or changing tooling.
 - Character constraint: F2P now (ex-member). Never withdraw from or deposit
   to the bank. Keep/use the cash stack in inventory; leave bank cash alone.
+  (Buy offers pull inventory coins first, then bank - keep offer totals
+  well under the inventory cash stack.)
+- Mouse input moves the user's REAL cursor (single-cursor desktop; SendInput).
+  VM/second session planned later for an independent cursor. Batch live
+  mouse steps and warn before running them.
