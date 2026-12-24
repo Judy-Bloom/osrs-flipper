@@ -537,6 +537,19 @@ Only 3 F2P slots exist, so a slot is a scarce asset, not a scratch pad:
     scale 1.0) is the fix - verified med→cell2 @0.89, wine→cell4 @0.93.
   Queue-share stays 0.10 against /1h volumes; recheck after the next
   two completed cycles (axe/platebody placed 00:06-00:07 Dec 24).
+  **Addendum Dec 24 00:16:** platebody buy 125@2,600 filled ≤4m55s
+  (green 00:12:02) - another instant-match burst, collected via the
+  icon locator, sell @2,799 placed. But Rune axe buy 40@7,046 sat at
+  **0% for 10 min** and the med helm sell @11,318 at **0% for 9 min**:
+  joining at the last print = back of the FIFO queue at that price, and
+  the 10%-share ETA is fiction until the queue ahead clears. Fast
+  cycles happen only when standing opposite offers exist at/through
+  our price (instant price-improved match). Rule: on a ≥10 min flat
+  checkpoint stall, step over the print (edit_offer_price: axe
+  7,046→7,126, med sell 11,318→11,268, both verified in offer view);
+  if still flat after another 15 min, abort and free the slot. Prefer
+  candidates whose directional flow is high enough that queue-clearing
+  is minutes, not hours.
 
 ## 10. Sources
 

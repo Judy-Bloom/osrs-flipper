@@ -61,6 +61,7 @@ SELL_ALL_QTY_BTN = (335, 420)  # sell-setup 'All' button (full stack qty, no typ
 PRICE_MORE_BTN = (695, 420)    # price '...' button (assumed same entry pattern)
 CONFIRM_BTN = (477, 552)
 ABORT_BTN = (650, 530)         # red X on offer-status screen (aborts; no confirm dialog)
+EDIT_BTN = (610, 530)          # pencil on offer-status screen (reopens setup to edit price)
 OFFER_ITEM_BOX = (755, 550)    # item box on offer-status screen (collects items to inventory)
 OFFER_COINS_BOX = (825, 550)   # coins box on offer-status screen (collects coins to inventory)
 LOGIN_OK_BTN = (705, 560)      # "You were disconnected" [Ok]
@@ -354,6 +355,36 @@ class GEClient:
         self.click_frame(*OFFER_COINS_BOX)
         time.sleep(0.8 if not self.input.dry_run else 0.0)
         return self.back()
+
+    def edit_offer_price(self, slot_index: int, new_price: int) -> State:
+        """Reprice an open offer: view -> pencil (spinner ~2-4s while the
+        setup reloads) -> price '...' -> type -> Confirm. Verified live
+        2026-12-24 (axe buy 7046->7126, med sell 11318->11268). Use when a
+        checkpoint stall shows a back-of-queue join: step over the last
+        print instead of waiting for the queue to clear."""
+        self._check_usable_slot(slot_index)
+        state = self.view_offer(slot_index)
+        if state is not State.GE_OFFER:
+            return state
+        self.click_frame(*EDIT_BTN)
+        time.sleep(1.0 if not self.input.dry_run else 0.0)
+        deadline = time.time() + 15.0
+        ready = False
+        while time.time() < deadline:
+            if self.detect(self.capture.grab())[0] is State.GE_SETUP_READY:
+                ready = True
+                break
+            time.sleep(0.75 if not self.input.dry_run else 0.0)
+            if self.input.dry_run:
+                ready = True
+                break
+        if not ready:
+            print(f"  !! edit setup never appeared for slot {slot_index}")
+            return State.UNKNOWN
+        if not self._set_qty_price(None, new_price):
+            return State.UNKNOWN
+        self.click_frame(*CONFIRM_BTN)
+        return self.wait_for_state(State.GE_OPEN, timeout_s=12.0)
 
     def back(self) -> State:
         """Click the setup/offer back arrow (returns to the slot list)."""
