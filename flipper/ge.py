@@ -57,6 +57,7 @@ SEARCH_ICON = (200, 242)       # item box on the setup screen (opens search)
 QTY_FIELD = (255, 372)         # quantity text field
 PRICE_FIELD = (660, 372)       # price-per-item text field
 QTY_MORE_BTN = (400, 420)      # quantity '...' button -> "How many do you wish to buy?"
+SELL_ALL_QTY_BTN = (335, 420)  # sell-setup 'All' button (full stack qty, no typing)
 PRICE_MORE_BTN = (695, 420)    # price '...' button (assumed same entry pattern)
 CONFIRM_BTN = (477, 552)
 OFFER_ITEM_BOX = (755, 550)    # item box on offer-status screen (collects items to inventory)
@@ -332,17 +333,18 @@ class GEClient:
         return (INV_ORIGIN[0] + col * INV_COL_PITCH,
                 INV_ORIGIN[1] + row * INV_ROW_PITCH)
 
-    def _set_qty_price(self, quantity: int, price: int,
+    def _set_qty_price(self, quantity: int | None, price: int,
                        qty_wait: State | None = State.GE_ENTRY) -> None:
         """Quantity then price via the '...' buttons. Quantity opens chatbox
         entry for both buy ("...wish to buy?") and sell ("...wish to sell?")
         - both templated -> GE_ENTRY; always wait for it before typing.
         Price opens a floating 'Enter price' box (verified live): its label
         lingers afterwards, so it is not a state template - pause instead."""
-        for label, (fx, fy), value, wait in (
-            ("quantity", QTY_MORE_BTN, quantity, qty_wait),
-            ("price", PRICE_MORE_BTN, price, None),
-        ):
+        steps = []
+        if quantity is not None:
+            steps.append(("quantity", QTY_MORE_BTN, quantity, qty_wait))
+        steps.append(("price", PRICE_MORE_BTN, price, None))
+        for label, (fx, fy), value, wait in steps:
             self.click_frame(fx, fy)
             if wait is not None:
                 self.wait_for_state(wait)
@@ -426,7 +428,8 @@ class GEClient:
     def setup_sell_offer(self, inventory_index: int, quantity: int, price: int,
                          slot_index: int = 0, confirm: bool = False,
                          item_id: int | None = None,
-                         direct: bool = True) -> State:
+                         direct: bool = True,
+                         sell_all: bool = False) -> State:
         """Drive: (direct) click inventory item on the GE slot list -> sell
         setup with item pre-selected (qty defaults to full stack), or
         (direct=False) slot sell icon -> setup -> click inventory item.
@@ -448,7 +451,14 @@ class GEClient:
         state = self.wait_for_state(State.GE_SETUP_READY)
         # qty prompt ("How many do you wish to sell?") must be open before
         # typing - typing blind here produced qty=1 in an early live test.
-        self._set_qty_price(quantity, price, qty_wait=State.GE_ENTRY)
+        # sell_all uses the setup's All button (full stack) instead of typing.
+        if sell_all:
+            print("  clicking All (full-stack quantity)")
+            self.click_frame(*SELL_ALL_QTY_BTN)
+            time.sleep(0.5 if not self.input.dry_run else 0.0)
+            self._set_qty_price(None, price, qty_wait=State.GE_ENTRY)
+        else:
+            self._set_qty_price(quantity, price, qty_wait=State.GE_ENTRY)
         state = self.detect(self.capture.grab())[0] if not self.input.dry_run else state
         if confirm:
             self.click_frame(*CONFIRM_BTN)

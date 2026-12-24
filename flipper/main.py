@@ -104,7 +104,8 @@ def cmd_sell(cfg: Config, args) -> None:
         state = client.setup_sell_offer(args.inv, args.qty, args.price,
                                         slot_index=args.slot,
                                         confirm=args.confirm,
-                                        item_id=args.item_id)
+                                        item_id=args.item_id,
+                                        sell_all=args.all)
         print(f"final state={state.value}")
     finally:
         client.close()
@@ -169,6 +170,7 @@ def main() -> None:
     p.add_argument("--slot", type=int, default=0, help="empty GE slot 0-7")
     p.add_argument("--confirm", action="store_true", help="actually click Confirm (default: stop before it)")
     p.add_argument("--item-id", type=int, default=None, help="wiki item id, for ledger offer log")
+    p.add_argument("--all", action="store_true", help="click the All button for full-stack qty instead of typing --qty")
     p = sub.add_parser("flip")
     p.add_argument("--item-id", type=int, required=True)
     p.add_argument("--qty", type=int, required=True)
