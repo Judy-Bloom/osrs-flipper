@@ -236,16 +236,15 @@ class GEClient:
         return out
 
     def slot_progress(self, frame: np.ndarray, slot_index: int) -> float:
-        """0..1 fill fraction of a slot's progress bar (green pixels).
-        Bar interior measured: x=83+205*col w=177, y=333+207*row h=16."""
+        """0..1 fill fraction of a slot's progress bar. Partial fills render
+        orange, full fills green, empty is near-black - so count bright
+        bar pixels. Interior measured: x=83+205*col w=177, y=333+207*row h=16."""
         col, row = slot_index % 4, slot_index // 4
         x0, y0 = 83 + 205 * col, 333 + 207 * row
-        crop = frame[y0:y0 + 16, x0:x0 + 177].astype(np.int16)
+        crop = frame[y0:y0 + 16, x0:x0 + 177]
         if crop.size == 0:
             return 0.0
-        b, g, r = crop[:, :, 0], crop[:, :, 1], crop[:, :, 2]
-        green = (g > 90) & ((g - r) > 40) & ((g - b) > 40)
-        return float(green.mean())
+        return float((crop.max(axis=2) > 90).mean())
 
     def view_offer(self, slot_index: int) -> State:
         """GE slots -> click slot panel -> offer-status view."""
