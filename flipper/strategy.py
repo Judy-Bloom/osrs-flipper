@@ -71,6 +71,18 @@ def rank(mapping: dict[int, ItemMapping], latest: dict[int, Latest],
         low_vol_h = bucket.low_volume * scale   # instant-sell prints /h
         high_vol_h = bucket.high_volume * scale  # instant-buy prints /h
         hourly_vol = low_vol_h + high_vol_h
+        if low_vol_h <= 0 or high_vol_h <= 0:
+            continue  # one-sided flow: a flip needs both legs to trade
+        # Outlier guard: /latest high/low are single last prints and can
+        # be stray trades far from the actively-traded market (live bug
+        # 2026-12-24: raw herring low print 50gp vs 1h avg_low 146gp -
+        # ranked as a 220% margin, but a buy at 50 would never fill).
+        # Reject candidates whose prints disagree with the bucket's
+        # average traded prices by >25% / >33%.
+        if bucket.avg_low and lat.low < 0.75 * bucket.avg_low:
+            continue
+        if bucket.avg_high and lat.high > 1.33 * bucket.avg_high:
+            continue
         # GE takes a 2% tax on the seller, floored per item, capped 5M/item
         # (so <50gp sales are untaxed). Margin must be net of tax.
         tax = min(lat.high // 50, 5_000_000)

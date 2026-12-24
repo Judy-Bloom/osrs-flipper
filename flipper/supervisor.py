@@ -426,6 +426,18 @@ class Supervisor:
             return None, "no fresh print to step over/under"
         if offer["state"] == "BUYING":
             target = lat.low + 1 if lat.low and lat.low > listed else int(listed * 1.01) + 1
+            # A stale/outlier low print can leave us far under the active
+            # market even after stepping over it (herring @50 vs avg 146).
+            # Stepping toward the 5m average low (capped by the +3% rule
+            # below) converges on the actively-traded price instead.
+            try:
+                from .prices import PricesClient
+                fm = PricesClient(self.cfg.prices_base,
+                                  self.cfg.user_agent).five_min().get(offer["itemId"])
+                if fm is not None and fm.avg_low and fm.avg_low > target:
+                    target = min(int(fm.avg_low), int(listed * 1.03) + 1)
+            except Exception:
+                pass
             if target <= listed or target > listed * 1.03:
                 return None, f"step to {target:,} outside +3% cap"
             if lat.high and lat.high - self._tax(lat.high) - target <= 0:
