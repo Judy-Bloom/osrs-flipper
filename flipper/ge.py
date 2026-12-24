@@ -18,7 +18,7 @@ import numpy as np
 from .capture import ScreenCapture, find_window
 from .config import Config
 from .input_controller import InputController
-from .vision import Vision
+from .vision import Match, Vision
 
 
 class State(enum.Enum):
@@ -34,17 +34,21 @@ class State(enum.Enum):
 
 # Frame coords measured 2026-12-23 on the 1435x949 window (see debug frames).
 # Assumes the RuneLite window keeps this size/layout; re-measure if resized.
+# Measured 2026-12-23 from ge_empty_slot template peaks (x=120/325/530,
+# pitch 205): buy box centre = peak-5, sell box centre = peak+103,
+# box row centre y=307 (bottom row +205). Earlier estimates put slot-1+
+# buy clicks in the gap between the boxes - do not regress.
 SLOT_BUY_ICONS = [  # green down-arrow box per empty slot, row-major (8 slots)
-    (150, 302), (375, 302), (585, 302), (730, 302),
-    (150, 518), (375, 518), (585, 518), (730, 518),
+    (115, 307), (320, 307), (525, 307), (730, 307),
+    (115, 512), (320, 512), (525, 512), (730, 512),
 ]
-SLOT_SELL_ICONS = [  # orange up-arrow box per empty slot (buy icon + ~76px)
-    (226, 302), (451, 302), (661, 302), (806, 302),
-    (226, 518), (451, 518), (661, 518), (806, 518),
+SLOT_SELL_ICONS = [  # orange up-arrow box per empty slot (buy icon + 108px)
+    (223, 307), (428, 307), (633, 307), (838, 307),
+    (223, 512), (428, 512), (633, 512), (838, 512),
 ]
 SLOT_CENTERS = [  # whole slot panel centre (opens offer-status view)
-    (172, 285), (385, 285), (585, 285), (780, 285),
-    (172, 498), (385, 498), (585, 498), (780, 498),
+    (169, 285), (374, 285), (579, 285), (784, 285),
+    (169, 498), (374, 498), (579, 498), (784, 498),
 ]
 SEARCH_ICON = (200, 242)       # item box on the setup screen (opens search)
 QTY_FIELD = (255, 372)         # quantity text field
@@ -52,11 +56,18 @@ PRICE_FIELD = (660, 372)       # price-per-item text field
 QTY_MORE_BTN = (400, 420)      # quantity '...' button -> "How many do you wish to buy?"
 PRICE_MORE_BTN = (695, 420)    # price '...' button (assumed same entry pattern)
 CONFIRM_BTN = (477, 552)
-COLLECT_BTN = (812, 167)       # 'Collect' on the GE slot-list screen
-OFFER_ITEM_BOX = (755, 550)    # item box on the offer-status screen (collects to inventory)
+OFFER_ITEM_BOX = (755, 550)    # item box on offer-status screen (collects items to inventory)
+OFFER_COINS_BOX = (825, 550)   # coins box on offer-status screen (collects coins to inventory)
 BACK_BTN = (105, 552)
 SEARCH_RESULT_X = [190, 475, 750]   # chatbox results grid, 3 cols ...
 SEARCH_RESULT_Y = [732, 812]        # ... 2 rows visible
+SEARCH_RESULTS_REGION = (0, 640, 920, 880)  # chatbox results area (frame coords)
+# Wiki item sprites are drawn in-game at this scale (measured: 175% DPI
+# display; Bones icon matched search/setup screens at 0.94-0.99, scale 1.75).
+# NOTE inventory sprites can differ (e.g. noted-style), so icon matching is
+# used for search results / setup / slot screens, not inventory.
+ICON_SCALE = 1.75
+WIKI_IMAGES = "https://oldschool.runescape.wiki/images/"
 # Inventory panel grid (sell-offer item selection clicks the item in the
 # inventory panel). Measured 2026-12-23 from sprite bounding boxes:
 # col centres 1035/1108/1182/1254 (pitch ~73), row1 centre y447, pitch ~63.
@@ -107,6 +118,61 @@ class GEClient:
         if "bank_interface" in matches:
             return State.BANK_OPEN, matches
         return State.UNKNOWN, matches
+
+    # -- item icon matching -----------------------------------------------------
+    def fetch_icon(self, icon_file: str) -> tuple[np.ndarray, np.ndarray] | None:
+        """Wiki sprite (BGR, alpha-mask) scaled to in-game size, cached in
+        icons_dir. Returns None on download/decode failure."""
+        import urllib.request
+        cache = Path(self.cfg.icons_dir) / icon_file
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        if not cache.exists():
+            try:
+                req = urllib.request.Request(WIKI_IMAGES + icon_file,
+                                             headers={"User-Agent": self.cfg.user_agent})
+                cache.write_bytes(urllib.request.urlopen(req, timeout=15).read())
+            except Exception as e:
+                print(f"  !! icon download failed {icon_file}: {e}")
+                return None
+        img = cv2.imread(str(cache), cv2.IMREAD_UNCHANGED)
+        if img is None:
+            return None
+        if len(img.shape) == 3 and img.shape[2] == 4:
+            bgr, alpha = img[:, :, :3], img[:, :, 3]
+        else:
+            bgr, alpha = img, np.full(img.shape[:2], 255, np.uint8)
+        size = (max(1, round(bgr.shape[1] * ICON_SCALE)),
+                max(1, round(bgr.shape[0] * ICON_SCALE)))
+        bgr = cv2.resize(bgr, size, interpolation=cv2.INTER_LINEAR)
+        mask = cv2.resize((alpha > 25).astype(np.uint8) * 255, size,
+                          interpolation=cv2.INTER_NEAREST)
+        return bgr, mask
+
+    def find_icon(self, frame: np.ndarray, icon_file: str,
+                  region: tuple[int, int, int, int] | None = None,
+                  threshold: float = 0.85) -> "Match | None":
+        """Locate an item sprite in a frame/region by masked template match."""
+        got = self.fetch_icon(icon_file)
+        if got is None:
+            return None
+        tpl, mask = got
+        ox = oy = 0
+        if region is not None:
+            x1, y1, x2, y2 = region
+            frame = frame[y1:y2, x1:x2]
+            ox, oy = x1, y1
+        if tpl.shape[0] > frame.shape[0] or tpl.shape[1] > frame.shape[1]:
+            return None
+        res = cv2.matchTemplate(frame, tpl, cv2.TM_CCORR_NORMED, mask=mask)
+        _, maxv, _, maxloc = cv2.minMaxLoc(np.nan_to_num(res))
+        if maxv < threshold:
+            return None
+        return Match(icon_file, float(maxv), maxloc[0] + ox, maxloc[1] + oy,
+                     tpl.shape[1], tpl.shape[0])
+
+    def find_search_result(self, frame: np.ndarray, icon_file: str) -> "Match | None":
+        """Exact-item match within the chatbox search-results area."""
+        return self.find_icon(frame, icon_file, SEARCH_RESULTS_REGION)
 
     # -- frame-coordinate clicking ------------------------------------------
     def click_frame(self, x: int, y: int) -> None:
@@ -178,13 +244,22 @@ class GEClient:
         return self.wait_for_state(State.GE_OFFER)
 
     def collect_offer(self, slot_index: int) -> State:
-        """Collect one completed offer: view it, click the item box in the
-        offer-status screen. Items land in inventory (verified live with
-        Bones, 2026-12-23); returns to the slot list afterwards."""
+        """Collect one completed offer: view it, click the item box, then
+        the coins box (instant-buy refunds sit there; if any remain the
+        view stays open), to inventory. Verified live 2026-12-23."""
         state = self.view_offer(slot_index)
         if state is not State.GE_OFFER:
             return state
         self.click_frame(*OFFER_ITEM_BOX)
+        time.sleep(0.8 if not self.input.dry_run else 0.0)
+        if not self.input.dry_run:
+            state = self.detect(self.capture.grab())[0]
+            if state is State.GE_OFFER:
+                self.click_frame(*OFFER_COINS_BOX)
+                state = self.wait_for_state(State.GE_OFFER, timeout_s=2.0)
+                if state is State.GE_OFFER:
+                    state = self.back()
+            return state
         return self.wait_for_state(State.GE_OPEN)
 
     def back(self) -> State:
@@ -224,7 +299,8 @@ class GEClient:
     def setup_buy_offer(self, item_name: str, quantity: int, price: int,
                         slot_index: int = 0, result_index: int = 0,
                         confirm: bool = False,
-                        item_id: int | None = None) -> State:
+                        item_id: int | None = None,
+                        icon_file: str | None = None) -> State:
         """Drive: GE slots -> buy icon -> search item -> pick result ->
         enter qty/price -> (optionally) Confirm. Stops before Confirm
         unless confirm=True. All clicks are dry-run when cfg.dry_run."""
@@ -247,9 +323,20 @@ class GEClient:
         print(f"  type {item_name!r}")
         self.input.type_text(item_name)
         time.sleep(1.0 if not self.input.dry_run else 0.0)
-        # 4) pick result cell (caller picks index; OCR name-matching is TODO)
-        cx, cy = self.search_result_cell(result_index)
-        self.click_frame(cx, cy)
+        # 4) pick the result: exact-item icon match if we have the sprite,
+        #    else the caller-supplied cell index (fallback, name-blind).
+        clicked = False
+        if icon_file:
+            m = self.find_search_result(self.capture.grab(), icon_file)
+            if m is not None:
+                print(f"  icon match {icon_file} score={m.score:.2f} at ({m.center[0]},{m.center[1]})")
+                self.click_frame(*m.center)
+                clicked = True
+            else:
+                print(f"  !! icon {icon_file} not found in results; falling back to index {result_index}")
+        if not clicked:
+            cx, cy = self.search_result_cell(result_index)
+            self.click_frame(cx, cy)
         state = self.wait_for_state(State.GE_SETUP_READY)
         # 5) quantity, then price
         self._set_qty_price(quantity, price)
@@ -310,16 +397,18 @@ class GEClient:
         return state
 
     # -- collect ---------------------------------------------------------------
-    def collect_all(self) -> State:
-        """Click the GE-main Collect button (collects all completed offers:
-        coins to money pouch, items to bank). NOTE character constraint:
-        user said never bank items/cash - collected GE items land in the
-        bank by game mechanics, so only call this with explicit approval."""
-        state = self.detect(self.capture.grab())[0]
-        if state is not State.GE_OPEN:
-            print(f"  !! expected GE_OPEN, got {state.value} - aborting")
+    # NOTE: the GE-main Collect button sends items/coins to the BANK, which
+    # violates this character's constraint (bank untouched, inventory cash
+    # only). Collection here always goes through the offer view instead:
+    # item box -> inventory items, coins box -> inventory coins (verified
+    # live). For completed sell offers collect coins first, then it may
+    # stay on the offer view; caller backs out as needed.
+    def collect_offer_coins(self, slot_index: int) -> State:
+        """View a completed sell offer and click its coins box (to inventory)."""
+        state = self.view_offer(slot_index)
+        if state is not State.GE_OFFER:
             return state
-        self.click_frame(*COLLECT_BTN)
+        self.click_frame(*OFFER_COINS_BOX)
         time.sleep(1.0 if not self.input.dry_run else 0.0)
         return self.detect(self.capture.grab())[0] if not self.input.dry_run else state
 

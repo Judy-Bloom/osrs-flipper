@@ -1,6 +1,8 @@
 """Item ranking: pick F2P candidates with margin + volume."""
 from __future__ import annotations
 
+import time
+
 from dataclasses import dataclass
 
 from .config import Config
@@ -23,21 +25,35 @@ class Candidate:
 
 def rank(mapping: dict[int, ItemMapping], latest: dict[int, Latest],
          five_min: dict[int, FiveMin], cfg: Config,
-         ledger: Ledger | None = None) -> list[Candidate]:
+         ledger: Ledger | None = None,
+         one_hour: dict[int, FiveMin] | None = None) -> list[Candidate]:
     out: list[Candidate] = []
+    now = int(time.time())
+    max_age = cfg.max_price_age_h * 3600
     for item_id, m in mapping.items():
         if cfg.f2p_only and m.members:
             continue
         lat = latest.get(item_id)
         if not lat or lat.high is None or lat.low is None or lat.low <= 0:
             continue
-        fm = five_min.get(item_id)
+        # high/low are independent last-trade streams (instant-buy vs
+        # instant-sell) and can be days apart; a stale side is not a spread.
+        if lat.high_time is None or lat.low_time is None:
+            continue
+        if now - lat.high_time > max_age or now - lat.low_time > max_age:
+            continue
         hourly_vol = 0
-        if fm:
-            hourly_vol = (fm.high_volume + fm.low_volume) * 12  # 5m buckets -> hourly
-        # GE takes a 2% tax on the sell price (verified in-game: 250 -> 245),
-        # so margin must be net of tax or thin flips look profitable when not.
-        margin = (lat.high - int(lat.high * 0.02)) - lat.low
+        oh = one_hour.get(item_id) if one_hour else None
+        if oh:
+            hourly_vol = oh.high_volume + oh.low_volume
+        else:
+            fm = five_min.get(item_id)
+            if fm:
+                hourly_vol = (fm.high_volume + fm.low_volume) * 12  # 5m buckets -> hourly
+        # GE takes a 2% tax on the seller, floored per item, capped 5M/item
+        # (so <50gp sales are untaxed). Margin must be net of tax.
+        tax = min(int(lat.high * 0.02), 5_000_000)
+        margin = (lat.high - tax) - lat.low
         margin_pct = (margin / lat.low) * 100 if lat.low else 0.0
         if margin < cfg.min_margin_gp or margin_pct < cfg.min_margin_pct:
             continue

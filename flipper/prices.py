@@ -13,6 +13,7 @@ class ItemMapping:
     members: bool
     limit: int | None
     value: int | None
+    icon: str | None = None  # wiki sprite filename, e.g. "Bones.png"
 
 
 @dataclass
@@ -25,10 +26,15 @@ class Latest:
 
 @dataclass
 class FiveMin:
-    avg_high: int | None
-    avg_low: int | None
+    # v2 averages are floats (<=2dp) and may be null
+    avg_high: float | None
+    avg_low: float | None
     high_volume: int = 0
     low_volume: int = 0
+
+
+# Same aggregate shape as FiveMin, from the /1h endpoint (official).
+OneHour = FiveMin
 
 
 class PricesClient:
@@ -52,6 +58,7 @@ class PricesClient:
             out[int(e["id"])] = ItemMapping(
                 id=int(e["id"]), name=str(e.get("name", "?")),
                 members=bool(e.get("members")), limit=e.get("limit"), value=e.get("value"),
+                icon=e.get("icon"),
             )
         return out
 
@@ -63,11 +70,18 @@ class PricesClient:
             for k, v in raw.items()
         }
 
-    def five_min(self) -> dict[int, FiveMin]:
-        raw = self._get("/5m").get("data", {})
+    def _aggregates(self, path: str) -> dict[int, FiveMin]:
+        raw = self._get(path).get("data", {})
         return {
             int(k): FiveMin(avg_high=v.get("avgHighPrice"), avg_low=v.get("avgLowPrice"),
                             high_volume=int(v.get("highPriceVolume") or 0),
                             low_volume=int(v.get("lowPriceVolume") or 0))
             for k, v in raw.items()
         }
+
+    def five_min(self) -> dict[int, FiveMin]:
+        return self._aggregates("/5m")
+
+    def one_hour(self) -> dict[int, OneHour]:
+        """Hourly aggregates — far less noisy than 12x a single /5m block."""
+        return self._aggregates("/1h")

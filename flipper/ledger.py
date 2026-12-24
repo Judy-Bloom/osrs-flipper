@@ -36,11 +36,22 @@ class Ledger:
         self.conn.commit()
 
     def bought_in_window(self, item_id: int, now: int | None = None) -> int:
+        """Qty bought in the *current* buy-limit window. GE windows anchor
+        at the first purchase in the window and reset fully 4h later (not
+        rolling per-unit), so replay buys into anchored windows."""
         now = int(now or time.time())
-        cur = self.conn.execute(
-            "SELECT COALESCE(SUM(qty),0) FROM buys WHERE item_id=? AND ts > ?",
-            (item_id, now - BUY_LIMIT_WINDOW_S))
-        return int(cur.fetchone()[0])
+        rows = self.conn.execute(
+            "SELECT ts, qty FROM buys WHERE item_id=? ORDER BY ts ASC",
+            (item_id,)).fetchall()
+        window_start, total = None, 0
+        for ts, qty in rows:
+            if window_start is None or ts >= window_start + BUY_LIMIT_WINDOW_S:
+                window_start, total = ts, qty
+            else:
+                total += qty
+        if window_start is None or now >= window_start + BUY_LIMIT_WINDOW_S:
+            return 0
+        return int(total)
 
     def log_offer(self, item_id: int, side: str, price: int, state: str) -> None:
         self.conn.execute("INSERT INTO offers (item_id,side,price,state,ts) VALUES (?,?,?,?,?)",

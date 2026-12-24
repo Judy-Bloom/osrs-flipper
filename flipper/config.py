@@ -17,6 +17,7 @@ class Config:
 
     # Vision
     templates_dir: str = str(FLIP_DIR / "templates")
+    icons_dir: str = str(FLIP_DIR / "icons")  # cache of downloaded wiki item sprites
     debug_dir: str = str(FLIP_DIR / "debug")
     match_threshold: float = 0.85
 
@@ -33,9 +34,11 @@ class Config:
     max_item_price: int = 2_000_000
     capital_gp: int = 1_000_000
 
-    # Prices API
-    prices_base: str = "https://prices.runescape.wiki/api/v1/osrs"
+    # Prices API (v2; v1 may be removed. Poll bulk endpoints at most every
+    # 2-5 min; never loop ?id= over all items)
+    prices_base: str = "https://prices.runescape.wiki/api/v2/osrs"
     user_agent: str = "ge-flipper/0.1 (local dev; contact: owner)"
+    max_price_age_h: int = 24  # reject /latest prints older than this (either side)
 
     # Ledger
     db_path: str = str(FLIP_DIR / "ledger.db")

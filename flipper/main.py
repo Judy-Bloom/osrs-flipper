@@ -35,7 +35,8 @@ def cmd_rank(cfg: Config, args) -> None:
     c = PricesClient(cfg.prices_base, cfg.user_agent)
     ledger = Ledger(cfg.db_path)
     try:
-        results = rank(c.mapping(), c.latest(), c.five_min(), cfg, ledger)
+        results = rank(c.mapping(), c.latest(), c.five_min(), cfg, ledger,
+                       one_hour=c.one_hour())
     finally:
         ledger.close()
     print(f"{len(results)} F2P candidates (margin>={cfg.min_margin_gp}gp, "
@@ -73,6 +74,13 @@ def cmd_probe(cfg: Config, args) -> None:
 
 
 def cmd_buy(cfg: Config, args) -> None:
+    icon_file = None
+    if args.item_id is not None:
+        from .prices import PricesClient
+        m = PricesClient(cfg.prices_base, cfg.user_agent).mapping().get(args.item_id)
+        icon_file = m.icon if m else None
+        if icon_file:
+            print(f"item_id {args.item_id} = {m.name}, icon={icon_file}")
     client = GEClient(cfg)
     if not client.open():
         return
@@ -81,7 +89,8 @@ def cmd_buy(cfg: Config, args) -> None:
                                        slot_index=args.slot,
                                        result_index=args.result,
                                        confirm=args.confirm,
-                                       item_id=args.item_id)
+                                       item_id=args.item_id,
+                                       icon_file=icon_file)
         print(f"final state={state.value}")
     finally:
         client.close()
