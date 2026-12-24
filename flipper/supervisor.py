@@ -49,13 +49,17 @@ RANK_TTL_S = 180            # Prices API bulk endpoints: at most ~3 min
 class Supervisor:
     def __init__(self, cfg: Config, client: GEClient,
                  poll_s: float = 15.0, pin_env: str = "OSRS_GE_PIN",
-                 stall_s: float = STALL_WARN_S, max_stall_steps: int = 3):
+                 stall_s: float = STALL_WARN_S, max_stall_steps: int = 3,
+                 allow_overnight: bool = False):
         self.cfg = cfg
         self.client = client
         self.poll_s = poll_s
         self.pin_env = pin_env
         self.stall_s = stall_s
         self.max_stall_steps = max_stall_steps
+        # Overnight lowballs (deep under active market) park only in
+        # slots left over after day candidates - never prime trading.
+        self.allow_overnight = allow_overnight
         self.ledger = Ledger(cfg.db_path)
         self._sell_plan: dict[int, int] = {}        # item_id -> sell price
         self._recorded_buys: set[tuple] = set()     # buy fills logged this run
@@ -135,7 +139,8 @@ class Supervisor:
         c = PricesClient(self.cfg.prices_base, self.cfg.user_agent)
         self._mapping = c.mapping()
         self._candidates = rank(self._mapping, c.latest(), c.five_min(),
-                                self.cfg, self.ledger, one_hour=c.one_hour())
+                                self.cfg, self.ledger, one_hour=c.one_hour(),
+                                include_lowball=self.allow_overnight)
         self._candidates_at = time.time()
         return self._candidates
 
@@ -360,24 +365,33 @@ class Supervisor:
         except Exception as e:  # network/API failure must not kill the loop
             return [f"ranking failed ({e}); no buys placed this cycle"]
         placed_ids: set[int] = set()
-        for slot in empty:
-            chosen = None
+
+        def _pick(slot: int, horizon: str):
             for cand in candidates:
+                if cand.horizon != horizon:
+                    continue
                 if cand.item_id in active_ids or cand.item_id in placed_ids:
                     continue
                 qty = min(cand.achievable_qty,
                           available // cand.buy_price if cand.buy_price else 0)
                 if qty * cand.buy_price < self.cfg.min_order_value_gp:
                     continue
-                chosen = (cand, qty)
-                break
+                return cand, qty
+            return None
+
+        for slot in empty:
+            # day flips first; overnight lowballs only into slots a day
+            # candidate didn't take (and only when the lane is enabled)
+            chosen = _pick(slot, "day")
+            if chosen is None and self.allow_overnight:
+                chosen = _pick(slot, "overnight")
             if chosen is None:
                 actions.append(f"slot {slot}: no candidate clears cash/floor this cycle")
                 continue
             cand, qty = chosen
             if self.client.input.dry_run:
                 actions.append(f"slot {slot}: would buy {qty}x {cand.name} @{cand.buy_price:,} "
-                               f"(top ranked; sell plan @{cand.sell_price:,})")
+                               f"[{cand.horizon}; sell plan @{cand.sell_price:,}]")
                 placed_ids.add(cand.item_id)
                 continue
             if not self._ensure_open():
@@ -392,7 +406,7 @@ class Supervisor:
                 placed_ids.add(cand.item_id)
                 available -= qty * cand.buy_price
                 actions.append(f"slot {slot}: bought {qty}x {cand.name} @{cand.buy_price:,} "
-                               f"(sell plan @{cand.sell_price:,})")
+                               f"[{cand.horizon}; sell plan @{cand.sell_price:,}]")
             else:
                 actions.append(f"slot {slot}: buy of {cand.name} failed "
                                f"(state={state.value}); stopping placements")

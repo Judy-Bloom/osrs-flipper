@@ -29,12 +29,18 @@ class Candidate:
     projected_profit_gp: int = 0
     cycle_eta_h: float = 0.0
     profit_per_slot_hour_gp: float = 0.0
+    # "day" = priced at the active market, expected to fill in hours.
+    # "overnight" = deep lowball (<75% of avg traded low): parked while
+    # asleep in a slot that would otherwise idle; fill ETA is not the
+    # queue-share model (effective share ~0 at that price).
+    horizon: str = "day"
 
 
 def rank(mapping: dict[int, ItemMapping], latest: dict[int, Latest],
          five_min: dict[int, FiveMin], cfg: Config,
          ledger: Ledger | None = None,
-         one_hour: dict[int, FiveMin] | None = None) -> list[Candidate]:
+         one_hour: dict[int, FiveMin] | None = None,
+         include_lowball: bool = False) -> list[Candidate]:
     out: list[Candidate] = []
     now = int(time.time())
     max_age = cfg.max_price_age_h * 3600
@@ -76,10 +82,14 @@ def rank(mapping: dict[int, ItemMapping], latest: dict[int, Latest],
         # Outlier guard: /latest high/low are single last prints and can
         # be stray trades far from the actively-traded market (live bug
         # 2026-12-24: raw herring low print 50gp vs 1h avg_low 146gp -
-        # ranked as a 220% margin, but a buy at 50 would never fill).
-        # Reject candidates whose prints disagree with the bucket's
-        # average traded prices by >25% / >33%.
-        if bucket.avg_low and lat.low < 0.75 * bucket.avg_low:
+        # ranked as a 220% margin, but a buy at 50 would never fill in a
+        # day session). A low print >25% under the average traded low
+        # is a LOWBALL: excluded from day flips; only kept (tagged
+        # overnight) when include_lowball asks for the overnight lane.
+        # A high print >33% over the average is always rejected (no
+        # trustworthy sell target).
+        lowball = bool(bucket.avg_low and lat.low < 0.75 * bucket.avg_low)
+        if lowball and not include_lowball:
             continue
         if bucket.avg_high and lat.high > 1.33 * bucket.avg_high:
             continue
@@ -115,6 +125,8 @@ def rank(mapping: dict[int, ItemMapping], latest: dict[int, Latest],
         buy_eta = qty / max(1.0, share * low_vol_h)
         sell_eta = qty / max(1.0, share * high_vol_h)
         cycle_h = buy_eta + sell_eta
+        if lowball:
+            cycle_h = max(cycle_h, 24.0)  # overnight park, not a day flip
         projected = qty * margin
         profit_per_slot_h = projected / cycle_h if cycle_h > 0 else 0.0
         if profit_per_slot_h < cfg.min_profit_per_slot_hour_gp:
@@ -122,6 +134,9 @@ def rank(mapping: dict[int, ItemMapping], latest: dict[int, Latest],
         out.append(Candidate(item_id, m.name, lat.low, lat.high, margin,
                              margin_pct, hourly_vol, m.limit, remaining,
                              low_vol_h, high_vol_h, qty, order_value,
-                             projected, cycle_h, profit_per_slot_h))
-    out.sort(key=lambda c: c.profit_per_slot_hour_gp, reverse=True)
+                             projected, cycle_h, profit_per_slot_h,
+                             horizon="overnight" if lowball else "day"))
+    # day flips first (by profit/slot-h); overnight lowballs trail
+    out.sort(key=lambda c: (c.horizon == "overnight",
+                            -c.profit_per_slot_hour_gp))
     return out

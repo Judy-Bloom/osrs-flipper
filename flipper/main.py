@@ -251,7 +251,8 @@ def cmd_trade(cfg: Config, args) -> None:
     if not client.open():
         return
     try:
-        sup = Supervisor(cfg, client, poll_s=args.poll_seconds, pin_env=args.pin_env)
+        sup = Supervisor(cfg, client, poll_s=args.poll_seconds, pin_env=args.pin_env,
+                         allow_overnight=args.overnight)
         sup.run(iterations=1 if args.once else args.iterations)
     finally:
         client.close()
@@ -330,6 +331,7 @@ def main() -> None:
     p.add_argument("--once", action="store_true", help="single cycle then exit")
     p.add_argument("--poll-seconds", type=float, default=15.0, help="seconds between cycles")
     p.add_argument("--pin-env", default="OSRS_GE_PIN", help="env var holding the GE PIN (never stored)")
+    p.add_argument("--overnight", action="store_true", help="allow deep-lowball overnight parks in leftover slots")
     p = sub.add_parser("relist", help="abort a partial buy's remainder, collect fills, relist at sell price")
     p.add_argument("--slot", type=int, choices=range(3), required=True)
     p.add_argument("--price", type=int, default=None, help="sell price (default: fresh wiki high)")
