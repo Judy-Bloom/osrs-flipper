@@ -579,6 +579,19 @@ Only 3 F2P slots exist, so a slot is a scarce asset, not a scratch pad:
   floor per unit; if the market has moved through your margin, abort
   and re-rank. All 3 slots free at 00:53; wine margin 0 (high 1,235)
   - still held in inventory, relist only at high ≥ ~1,290.
+  **Dec 24 morning:** wine high recovered (1,286); sold 209@1,280
+  (green, coins collected). Med helm buy #2 (70@10,864) filled green;
+  sell skipped - fresh high fell to 11,000 (margin −84) - 72 helms
+  held in inventory, relist at high ≥ ~11,140. Amulet of power buy
+  entered @1gp (digit-drop race survived the 1.8s settle): aborted,
+  and the retry was skipped when its low rose to 2,258 (margin +39 -
+  below floor). Pre-Confirm price verification on the setup screen is
+  the next hardening step. **Dialogues are now scripted, not
+  hand-walked:** `ensure_ge_open()` / `open_ge()` (booth points ->
+  clerk dialogue with measured line coords), `enter_pin()` classifying
+  the scrambling keypad by digit-glyph templates (36/36 cross-frame
+  offline; live-tested `ensure_ge_open` reached GE_OPEN, PIN pad was
+  trusted this session so `enter_pin` awaits a live pad test).
 
 ## 10. Sources
 
