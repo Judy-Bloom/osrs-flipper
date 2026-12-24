@@ -257,6 +257,23 @@ def cmd_trade(cfg: Config, args) -> None:
         client.close()
 
 
+def cmd_relist(cfg: Config, args) -> None:
+    """Generic action: abort a partially-filled buy's unfilled remainder,
+    collect the filled units, and relist them for sale (All qty)."""
+    from .supervisor import Supervisor
+    client = GEClient(cfg)
+    if not client.open():
+        return
+    try:
+        sup = Supervisor(cfg, client)
+        try:
+            print(sup.abort_remaining_and_sell(args.slot, sell_price=args.price))
+        finally:
+            sup.ledger.close()
+    finally:
+        client.close()
+
+
 def cmd_run(cfg: Config, args) -> None:
     client = GEClient(cfg)
     if not client.open():
@@ -288,6 +305,9 @@ def main() -> None:
     p.add_argument("--once", action="store_true", help="single cycle then exit")
     p.add_argument("--poll-seconds", type=float, default=15.0, help="seconds between cycles")
     p.add_argument("--pin-env", default="OSRS_GE_PIN", help="env var holding the GE PIN (never stored)")
+    p = sub.add_parser("relist", help="abort a partial buy's remainder, collect fills, relist at sell price")
+    p.add_argument("--slot", type=int, choices=range(3), required=True)
+    p.add_argument("--price", type=int, default=None, help="sell price (default: fresh wiki high)")
     p = sub.add_parser("buy")
     p.add_argument("--item", required=True, help="search text, e.g. bones")
     p.add_argument("--qty", type=int, required=True)
@@ -317,7 +337,8 @@ def main() -> None:
     cfg = _cfg(args)
     dispatch = {"prices": cmd_prices, "rank": cmd_rank, "stats": cmd_stats,
                 "checkin": cmd_checkin, "state": cmd_state, "capture": cmd_capture,
-                "probe": cmd_probe, "run": cmd_run, "trade": cmd_trade, "buy": cmd_buy, "sell": cmd_sell,
+                "probe": cmd_probe, "run": cmd_run, "trade": cmd_trade, "relist": cmd_relist,
+                "buy": cmd_buy, "sell": cmd_sell,
                 "flip": cmd_flip}
     dispatch[args.cmd](cfg, args)
 

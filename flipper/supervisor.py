@@ -71,16 +71,21 @@ class Supervisor:
             return True  # dry cycles only report; never click
         return self.client.ensure_ge_open(self._pin())
 
-    def _bridge_inventory_slot(self, item_id: int) -> int | None:
-        """Inventory slot index holding item_id per GE Bridge, or None."""
+    def _bridge_inventory_entry(self, item_id: int) -> tuple[int, int] | None:
+        """(slot, quantity) of the unique inventory stack of item_id per
+        GE Bridge, or None if absent/ambiguous."""
         state = ps.read_ge_bridge_state()
         if not state:
             return None
         items = state.get("inventory", {}).get("items", {})
         rows = items.values() if isinstance(items, dict) else items
-        hits = [it.get("slot") for it in rows
+        hits = [(it.get("slot"), it.get("quantity")) for it in rows
                 if isinstance(it, dict) and it.get("id") == item_id]
         return hits[0] if len(hits) == 1 else None
+
+    def _bridge_inventory_slot(self, item_id: int) -> int | None:
+        entry = self._bridge_inventory_entry(item_id)
+        return entry[0] if entry else None
 
     def _wait_bridge(self, pred, timeout_s: float = 10.0) -> bool:
         deadline = time.time() + timeout_s
@@ -177,6 +182,72 @@ class Supervisor:
             self._sell_plan.pop(item_id, None)
             return f"slot {slot}: sold {qty}x {name} @{sell_price} (inv slot {inv_slot}, All qty)"
         return f"slot {slot}: sell leg for {name} failed (state={state.value}); items held"
+
+    def abort_remaining_and_sell(self, slot: int, sell_price: int | None = None) -> dict:
+        """Generic action for a partially-filled BUY offer: abort the
+        unfilled remainder (refund to inventory), collect the filled
+        units, record the partial fill, then relist them for sale at
+        `sell_price` (or the fresh wiki high) via the All button.
+        Fail-closed at every step; this is the reusable version of the
+        one-off steel-platebody script run live on 2026-12-24. Also the
+        building block for a future loop rule (e.g. >90% filled but
+        flat: cut the tail and flip what's in hand)."""
+        result: dict = {"slot": slot, "action": "abort_remaining_and_sell"}
+        state = ps.read_ge_bridge_state()
+        if not state:
+            return {**result, "error": "GE Bridge state unavailable"}
+        offer = state.get("grandExchange", {}).get("offers", {}).get(str(slot), {})
+        item_id = offer.get("itemId")
+        filled = offer.get("completedQuantity") or 0
+        total = offer.get("totalQuantity") or 0
+        buy_price = offer.get("listedPrice") or 0
+        result.update({"item": offer.get("itemName"), "item_id": item_id,
+                       "filled": filled, "total": total, "buy_price": buy_price})
+        if offer.get("state") != "BUYING" or not item_id or filled <= 0:
+            return {**result, "error": "slot is not a partially-filled buy"}
+        if filled >= total:
+            return {**result, "error": "buy already complete; use collect/sell leg instead"}
+        sell_price = sell_price or self._sell_plan.get(item_id) or self._fresh_sell_price(item_id)
+        result["sell_price"] = sell_price
+        if self.client.input.dry_run:
+            return {**result, "dry_run": True,
+                    "would": f"abort {total-filled} unfilled, collect {filled}, sell @{sell_price}"}
+        if not sell_price:
+            return {**result, "error": "no fresh sell price; leaving buy untouched"}
+        if not self._ensure_open():
+            return {**result, "error": "GE not open (PIN/session?)"}
+        st = self.client.abort_offer(slot)
+        if st is not State.GE_OPEN:
+            return {**result, "error": f"abort did not reach slot list (state={st.value})"}
+        def _collected() -> bool:
+            entry = self._bridge_inventory_entry(item_id)
+            return entry is not None and entry[1] >= filled
+        self._wait_bridge(_collected, 45.0)  # inventory section lags (heartbeat)
+        entry = self._bridge_inventory_entry(item_id)
+        if entry is None or entry[1] < filled:
+            return {**result, "error": "filled units not located in inventory after abort; holding"}
+        inv_slot, inv_qty = entry
+        key = (slot, item_id, filled, buy_price, "abort")
+        if key not in self._recorded_buys:
+            self.ledger.record_buy(item_id, filled, buy_price)
+            self._recorded_buys.add(key)
+            print(f"  ledger: recorded partial buy fill {filled}x {result['item']} @{buy_price}")
+        tax = min(sell_price // 50, 5_000_000)
+        if inv_qty * sell_price < self.cfg.min_order_value_gp:
+            return {**result, "error": f"value {inv_qty*sell_price:,}gp below slot floor; holding in inventory",
+                    "inv_slot": inv_slot, "inv_qty": inv_qty}
+        if sell_price - tax <= buy_price:
+            return {**result, "error": "sell nets <= buy after tax; holding in inventory",
+                    "inv_slot": inv_slot, "inv_qty": inv_qty}
+        st = self.client.setup_sell_offer(inv_slot, inv_qty, sell_price,
+                                          slot_index=slot, confirm=True,
+                                          item_id=item_id, direct=True,
+                                          sell_all=True)
+        if st is not State.GE_OPEN:
+            return {**result, "error": f"sell leg failed (state={st.value}); units held in inventory",
+                    "inv_slot": inv_slot, "inv_qty": inv_qty}
+        return {**result, "status": "relisted", "inv_slot": inv_slot,
+                "qty_sold": inv_qty, "expected_net_gp": inv_qty * (sell_price - tax - buy_price)}
 
     def _place_buys(self, offers: list[dict], coins: int | None) -> list[str]:
         actions = []
