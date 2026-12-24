@@ -33,6 +33,7 @@ class State(enum.Enum):
     LOGIN_DISCONNECT = "login_disconnect"  # "You were disconnected..." [Ok]
     LOGIN_PLAY = "login_play"              # "Play Now / <account>"
     LOGIN_SPLASH = "login_splash"          # welcome splash [CLICK HERE TO PLAY]
+    GE_PIN = "ge_pin"                      # GE booth PIN pad (ge_pin template)
 
 
 # Frame coords measured 2026-12-23 on the 1435x949 window (see debug frames).
@@ -67,6 +68,25 @@ OFFER_COINS_BOX = (825, 550)   # coins box on offer-status screen (collects coin
 LOGIN_OK_BTN = (705, 560)      # "You were disconnected" [Ok]
 LOGIN_PLAY_BTN = (690, 520)    # "Play Now / <account>" (saved session, no credentials)
 LOGIN_SPLASH_BTN = (690, 635)  # welcome splash [CLICK HERE TO PLAY]
+# GE booth PIN pad: digit tiles in a fixed grid (keypad re-scrambles after
+# every digit). Cols x=140/300/465/615, rows y=290/415/545; row1 has 4 tiles,
+# rows 2-3 have 3 (chest/Exit art occupies col4). Digit glyphs are orange
+# (BGR ~ (0,125,250)) on red tiles; templates/pin_digits/*.png are binary
+# 24x32 glyph exemplars extracted from labeled live frames (36/36 correct
+# cross-frame in offline test 2026-12-24).
+PIN_TILE_CENTERS = [(140, 290), (300, 290), (465, 290), (615, 290),
+                    (140, 415), (300, 415), (465, 415),
+                    (140, 545), (300, 545), (465, 545)]
+PIN_DIGIT_LO = np.array([0, 100, 200], dtype=np.uint8)
+PIN_DIGIT_HI = np.array([90, 200, 255], dtype=np.uint8)
+# Opening the GE from the world: booth-counter click points verified by
+# hover text at two camera angles, plus the clerk-dialogue fallback.
+# Dialogue line centres measured from text bands in saved frames
+# (frame_after_clerk.png / frame_clerk_menu.png, 2026-12-24).
+BOOTH_POINTS = [(575, 335), (440, 340)]
+CLERK_POINT = (570, 315)          # clerk NPC (top-down angle)
+DIALOGUE_CONTINUE_BTN = (530, 834)  # "Click here to continue" link
+CLERK_TRADE_LINE = (475, 748)     # "I'd like to set up trade offers please."
 BACK_BTN = (105, 552)
 SEARCH_RESULT_X = [190, 475, 750]   # chatbox results grid, 3 cols ...
 SEARCH_RESULT_Y = [732, 812]        # ... 2 rows visible
@@ -118,6 +138,8 @@ class GEClient:
             return State.LOGIN_PLAY, matches
         if "login_splash" in matches:
             return State.LOGIN_SPLASH, matches
+        if "ge_pin" in matches:
+            return State.GE_PIN, matches
         if "ge_search_prompt" in matches:
             return State.GE_SEARCH, matches
         if "ge_qty_prompt" in matches or "ge_sell_qty_prompt" in matches:
@@ -422,6 +444,133 @@ class GEClient:
             time.sleep(2.0)
         print("  !! relogin timed out")
         return False
+
+    # -- PIN pad + opening the GE (scripted; no hand-held dialogues) --------
+    def _pin_glyphs(self) -> dict[int, list[np.ndarray]]:
+        out: dict[int, list[np.ndarray]] = {}
+        d = Path(self.cfg.templates_dir) / "pin_digits"
+        for p in sorted(d.glob("*.png")):
+            try:
+                digit = int(p.stem.split("_")[0])
+            except ValueError:
+                continue
+            img = cv2.imread(str(p), cv2.IMREAD_GRAYSCALE)
+            if img is not None:
+                out.setdefault(digit, []).append(img)
+        return out
+
+    @staticmethod
+    def _pin_tile_glyph(frame: np.ndarray, cx: int, cy: int) -> np.ndarray | None:
+        crop = frame[max(0, cy - 55):cy + 55, max(0, cx - 55):cx + 55]
+        m = cv2.inRange(crop, PIN_DIGIT_LO, PIN_DIGIT_HI)
+        ys, xs = np.nonzero(m)
+        if len(xs) < 20:
+            return None
+        g = m[ys.min():ys.max() + 1, xs.min():xs.max() + 1]
+        return cv2.resize(g, (24, 32), interpolation=cv2.INTER_NEAREST)
+
+    def _classify_pin_tiles(self, frame: np.ndarray,
+                            glyphs: dict[int, list[np.ndarray]]) -> list[tuple[int | None, float, tuple[int, int]]]:
+        """(digit, hamming distance, centre) per tile; digit None if no glyph."""
+        out = []
+        for cx, cy in PIN_TILE_CENTERS:
+            g = self._pin_tile_glyph(frame, cx, cy)
+            if g is None:
+                out.append((None, 1.0, (cx, cy)))
+                continue
+            best_d, best_dist = None, 1.0
+            for d, tmpls in glyphs.items():
+                for t in tmpls:
+                    dd = float((g != t).mean())
+                    if dd < best_dist:
+                        best_d, best_dist = d, dd
+            out.append((best_d, best_dist, (cx, cy)))
+        return out
+
+    def enter_pin(self, pin: str) -> bool:
+        """Enter the GE booth PIN on the scrambling keypad. `pin` is passed
+        by the caller (never stored in config/repo). Fail-closed: if the
+        needed digit's tile can't be classified confidently, stop without
+        clicking rather than guess (a wrong digit poisons the entry)."""
+        assert self.capture
+        glyphs = self._pin_glyphs()
+        if not glyphs:
+            print("  !! no PIN glyph templates in templates/pin_digits/")
+            return False
+        for pos, ch in enumerate(pin):
+            need = int(ch)
+            frame = self.capture.grab()
+            if self.detect(frame)[0] is not State.GE_PIN:
+                print(f"  !! PIN pad gone before digit {pos + 1}")
+                return False
+            ranked = sorted(self._classify_pin_tiles(frame, glyphs), key=lambda r: r[1])
+            mine = [r for r in ranked if r[0] == need]
+            if not mine or mine[0][1] > 0.30:
+                print(f"  !! digit {need} tile not confident (best={mine[:1]}); stopping")
+                return False
+            # margin over the best tile of any OTHER digit
+            other = [r for r in ranked if r[0] != need]
+            if other and other[0][1] - mine[0][1] < 0.02:
+                print(f"  !! digit {need} ambiguous vs {other[0][0]}; stopping")
+                return False
+            print(f"  PIN digit {pos + 1}/{len(pin)}: tile {mine[0][2]} dist={mine[0][1]:.3f}")
+            if self.input.dry_run:
+                continue
+            self.click_frame(*mine[0][2])
+            time.sleep(0.9)
+        if self.input.dry_run:
+            return False
+        deadline = time.time() + 8.0
+        while time.time() < deadline:
+            if self.detect(self.capture.grab())[0] is State.GE_OPEN:
+                return True
+            time.sleep(0.5)
+        print("  !! PIN entry did not reach GE_OPEN (wrong PIN?)")
+        return False
+
+    def open_ge(self, pin: str | None = None) -> bool:
+        """Open the GE interface from the world, scripted end-to-end:
+        already-open -> done; PIN pad -> enter_pin; else click verified
+        booth-counter points, falling back to the clerk dialogue
+        (continue -> 'set up trade offers'). Returns True on GE_OPEN."""
+        assert self.capture
+        frame = self.capture.grab()
+        state = self.detect(frame)[0]
+        if state is State.GE_OPEN:
+            return True
+        if state is State.GE_PIN:
+            return self.enter_pin(pin) if pin else False
+        if self.input.dry_run:
+            print("  [dry-run] would click booth/clerk to open GE")
+            return False
+        for pt in BOOTH_POINTS:
+            self.click_frame(*pt)
+            time.sleep(2.5)
+            state = self.detect(self.capture.grab())[0]
+            if state is State.GE_OPEN:
+                return True
+            if state is State.GE_PIN:
+                return self.enter_pin(pin) if pin else False
+        # clerk dialogue fallback
+        self.click_frame(*CLERK_POINT)
+        time.sleep(2.0)
+        self.click_frame(*DIALOGUE_CONTINUE_BTN)
+        time.sleep(1.5)
+        self.click_frame(*CLERK_TRADE_LINE)
+        time.sleep(2.5)
+        state = self.detect(self.capture.grab())[0]
+        if state is State.GE_PIN:
+            return self.enter_pin(pin) if pin else False
+        return state is State.GE_OPEN
+
+    def ensure_ge_open(self, pin: str | None = None) -> bool:
+        """Relogin if on a login screen, then open the GE. One call from
+        anywhere (login screen / world / PIN pad) to the slot list."""
+        assert self.capture
+        state = self.detect(self.capture.grab())[0]
+        if state in (State.LOGIN_DISCONNECT, State.LOGIN_PLAY, State.LOGIN_SPLASH):
+            self.relogin()
+        return self.open_ge(pin)
 
     @staticmethod
     def inventory_cell(index: int) -> tuple[int, int]:
