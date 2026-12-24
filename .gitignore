@@ -17,3 +17,10 @@ Thumbs.db
 # Local backups
 *.bak
 *.bak-*
+
+# Python / flipper
+__pycache__/
+.venv/
+*.db
+flipper/debug/*.png
+flipper/config.json

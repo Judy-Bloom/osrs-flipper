@@ -1,0 +1,127 @@
+"""CLI: prices | rank | capture | probe | run"""
+from __future__ import annotations
+
+import argparse
+import time
+from pathlib import Path
+
+from .config import Config, ROOT
+from .ge import GEClient
+
+
+def _cfg(args) -> Config:
+    cfg = Config.load(ROOT / "flipper" / "config.json" if (ROOT / "flipper" / "config.json").exists() else None)
+    if args.dry_run is not None:
+        cfg.dry_run = args.dry_run
+    if args.title:
+        cfg.window_title_contains = args.title
+    return cfg
+
+
+def cmd_prices(cfg: Config, args) -> None:
+    from .prices import PricesClient
+    c = PricesClient(cfg.prices_base, cfg.user_agent)
+    lat = c.latest()
+    print(f"{len(lat)} items with live prices")
+    for iid in list(lat)[: args.limit]:
+        v = lat[iid]
+        print(f"  {iid}: high={v.high} low={v.low}")
+
+
+def cmd_rank(cfg: Config, args) -> None:
+    from .ledger import Ledger
+    from .prices import PricesClient
+    from .strategy import rank
+    c = PricesClient(cfg.prices_base, cfg.user_agent)
+    ledger = Ledger(cfg.db_path)
+    try:
+        results = rank(c.mapping(), c.latest(), c.five_min(), cfg, ledger)
+    finally:
+        ledger.close()
+    print(f"{len(results)} F2P candidates (margin>={cfg.min_margin_gp}gp, "
+          f">={cfg.min_margin_pct}%, hourly vol>={cfg.min_hourly_volume})")
+    for r in results[: args.limit]:
+        print(f"  {r.name:35s} buy={r.buy_price:>9,} sell={r.sell_price:>9,} "
+              f"margin={r.margin:>8,} ({r.margin_pct:.1f}%) vol/h={r.hourly_volume:>7,} "
+              f"limit={r.buy_limit} remaining={r.remaining_limit}")
+
+
+def cmd_capture(cfg: Config, args) -> None:
+    from .capture import ScreenCapture, find_window
+    import cv2
+    rect = tuple(args.region) if args.region else (cfg.capture_region or find_window(cfg.window_title_contains))
+    if rect is None:
+        raise SystemExit(f"No window containing {cfg.window_title_contains!r} found; pass --region L T W H")
+    cap = ScreenCapture(tuple(rect))
+    try:
+        frame = cap.grab()
+    finally:
+        cap.close()
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(out), frame)
+    print(f"saved {frame.shape[1]}x{frame.shape[0]} -> {out}")
+
+
+def cmd_probe(cfg: Config, args) -> None:
+    client = GEClient(cfg)
+    if client.open():
+        try:
+            client.probe_once()
+        finally:
+            client.close()
+
+
+def cmd_buy(cfg: Config, args) -> None:
+    client = GEClient(cfg)
+    if not client.open():
+        return
+    try:
+        state = client.setup_buy_offer(args.item, args.qty, args.price,
+                                       slot_index=args.slot,
+                                       result_index=args.result,
+                                       confirm=args.confirm)
+        print(f"final state={state.value}")
+    finally:
+        client.close()
+
+
+def cmd_run(cfg: Config, args) -> None:
+    client = GEClient(cfg)
+    if not client.open():
+        return
+    try:
+        client.run_loop(iterations=args.iterations)
+    finally:
+        client.close()
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(prog="flipper")
+    ap.add_argument("--title", default=None, help="window title substring (default: RuneLite)")
+    ap.add_argument("--dry-run", dest="dry_run", action="store_true", default=None)
+    ap.add_argument("--live", dest="dry_run", action="store_false", help="actually send mouse/keyboard input")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for name in ("prices", "rank"):
+        p = sub.add_parser(name); p.add_argument("--limit", type=int, default=20)
+    p = sub.add_parser("capture"); p.add_argument("--out", default="flipper/debug/frame.png")
+    p.add_argument("--region", nargs=4, type=int, metavar=("L", "T", "W", "H"))
+    p = sub.add_parser("probe")
+    p = sub.add_parser("run"); p.add_argument("--iterations", type=int, default=None)
+    p = sub.add_parser("buy")
+    p.add_argument("--item", required=True, help="search text, e.g. bones")
+    p.add_argument("--qty", type=int, required=True)
+    p.add_argument("--price", type=int, required=True, help="price per item")
+    p.add_argument("--slot", type=int, default=0, help="empty GE slot 0-7")
+    p.add_argument("--result", type=int, default=0, help="search result cell 0-5")
+    p.add_argument("--confirm", action="store_true", help="actually click Confirm (default: stop before it)")
+    args = ap.parse_args()
+
+    cfg = _cfg(args)
+    dispatch = {"prices": cmd_prices, "rank": cmd_rank, "capture": cmd_capture,
+                "probe": cmd_probe, "run": cmd_run, "buy": cmd_buy}
+    dispatch[args.cmd](cfg, args)
+
+
+if __name__ == "__main__":
+    main()

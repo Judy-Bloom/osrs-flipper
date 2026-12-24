@@ -4,14 +4,20 @@ Shared project instructions for AI agents. Keep this file short and current.
 
 ## Project overview
 
-_One or two sentences: what this project is, who it is for, and its status._
+OSRS Grand Exchange auto-flipper bot (Python, RuneLite retro small-box window,
+color/template vision + SendInput, dry-run by default). Lives outside OneDrive
+like `sportswhatsupwiththat`; destined for a VM. F2P-first. Buy-offer flow
+(slot -> search -> qty/price -> Confirm) is live-verified; sell/collect,
+OCR item selection, and the ranked flip loop are not yet wired.
 
 ## Commands
 
-Replace the placeholders once the toolchain is chosen.
+Python 3.14 (`py` on Windows). Bot lives in `flipper/`.
 
-- Install: `TODO`
-- Build: `TODO`
+- Install: `py -m venv flipper\.venv; flipper\.venv\Scripts\python -m pip install -r flipper\requirements.txt`
+- Prices/rank (needs net): `flipper\.venv\Scripts\python -m flipper.main prices` / `... rank`
+- Capture/probe RuneLite window: `flipper\.venv\Scripts\python -m flipper.main capture` / `... probe`
+- Run (dry-run default, F9 panic): `flipper\.venv\Scripts\python -m flipper.main run --iterations 3`
 - Test: `TODO`
 - Lint / format: `TODO`
 
@@ -29,3 +35,5 @@ Replace the placeholders once the toolchain is chosen.
 - Do not commit, push, or rewrite history unless asked.
 - Do not edit generated or vendored files by hand.
 - Ask before adding dependencies or changing tooling.
+- Character constraint: F2P now (ex-member). Never withdraw from or deposit
+  to the bank. Keep/use the cash stack in inventory; leave bank cash alone.
