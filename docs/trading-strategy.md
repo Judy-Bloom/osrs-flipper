@@ -550,6 +550,16 @@ Only 3 F2P slots exist, so a slot is a scarce asset, not a scratch pad:
   if still flat after another 15 min, abort and free the slot. Prefer
   candidates whose directional flow is high enough that queue-clearing
   is minutes, not hours.
+  **Post-reprice deltas Dec 24 00:29:** axe after +80 bump filled
+  0→59% within ~10 in-world min; med sell after −50 undercut jumped
+  0→68/70 within ~7 min (750,924gp collected from the offer's first
+  collect box - partial-sell proceeds sit in box 1 at (745,545), not
+  the coins box). Small reprices (±1-2%) reliably unstick
+  back-of-queue joins - cheaper than aborting. Platebody sell stayed
+  0% for 17 min at the 2,799 high print, undercut to 2,749 (guide
+  2,728); verdict at next check-in, abort if still flat 15 min after
+  the undercut. Revised stall rule: flat 10 min → reprice over/under
+  print; flat 15 min after reprice → abort + collect, free the slot.
 
 ## 10. Sources
 
