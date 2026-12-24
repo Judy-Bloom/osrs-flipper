@@ -80,6 +80,45 @@ def cmd_stats(cfg: Config, args) -> None:
           "(3) anything confirmed but never recorded/colllected? reconcile before trading.")
 
 
+def cmd_checkin(cfg: Config, args) -> None:
+    """Reflection check-in: capture slot progress (no mouse), record a
+    checkpoint per usable slot, and compare the observed fill rate with
+    the previous checkpoint. Stalled slots (rate ~0) are flagged for
+    abort/reprice review instead of silently clogging a slot."""
+    from .ledger import Ledger
+    ledger = Ledger(cfg.db_path)
+    client = GEClient(cfg)
+    try:
+        if not client.open():
+            print("checkin: RuneLite window not found - recorded nothing")
+            return
+        frame = client.capture.grab()
+        state = client.detect(frame)[0]
+        print(f"checkin: state={state.value}")
+        if state.value != "ge_open":
+            print("checkin: not on GE slot list (logged out? run relogin); recorded nothing")
+            return
+        import time as _t
+        now = int(_t.time())
+        for slot in (0, 1, 2):
+            p = client.slot_progress(frame, slot)
+            done = client.slot_complete(frame, slot)
+            prev = ledger.last_checkpoint(slot)
+            line = f"  slot {slot}: progress={p:.0%}" + (" COMPLETE(green)" if done else "")
+            if prev and now > prev[0] and not client.find_empty_slots(frame).__contains__(slot):
+                rate = (p - prev[1]) / ((now - prev[0]) / 3600)  # fraction per hour
+                if p > prev[1] and rate > 0:
+                    eta = (1.0 - p) / rate
+                    line += f"  rate={rate:.0%}/h -> ~{eta:.1f}h to fill (observed, not model)"
+                elif p == prev[1] and p > 0:
+                    line += "  !! STALLED at same progress - review abort/reprice"
+            print(line)
+            ledger.record_checkpoint(slot, p, done, ts=now)
+    finally:
+        ledger.close()
+        client.close()
+
+
 def cmd_capture(cfg: Config, args) -> None:
     from .capture import ScreenCapture, find_window
     import cv2
@@ -195,6 +234,7 @@ def main() -> None:
     for name in ("prices", "rank"):
         p = sub.add_parser(name); p.add_argument("--limit", type=int, default=20)
     sub.add_parser("stats")
+    sub.add_parser("checkin")
     p = sub.add_parser("capture"); p.add_argument("--out", default="flipper/debug/frame.png")
     p.add_argument("--region", nargs=4, type=int, metavar=("L", "T", "W", "H"))
     p = sub.add_parser("probe")
@@ -226,7 +266,7 @@ def main() -> None:
 
     cfg = _cfg(args)
     dispatch = {"prices": cmd_prices, "rank": cmd_rank, "stats": cmd_stats,
-                "capture": cmd_capture,
+                "checkin": cmd_checkin, "capture": cmd_capture,
                 "probe": cmd_probe, "run": cmd_run, "buy": cmd_buy, "sell": cmd_sell,
                 "flip": cmd_flip}
     dispatch[args.cmd](cfg, args)

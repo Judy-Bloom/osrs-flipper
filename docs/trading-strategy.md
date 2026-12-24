@@ -507,6 +507,20 @@ Only 3 F2P slots exist, so a slot is a scarce asset, not a scratch pad:
   trading again. Weekly (or after any loss/stalled offer): re-read this
   spec against the ledger, re-derive thresholds from observed fill times,
   and re-check the legacy liquidation floors (darts, mitres).
+  `python -m flipper.main checkin` records per-slot progress checkpoints
+  (capture-only) so fill rates come from data, not memory; the completion
+  loop records a checkpoint every poll.
+
+  **Calibration log — 2026-12-23 first placements (10% share model):**
+  placed 23:27 med helm buy 70@10,863 (model cycle eta 1.5h), 23:29 wine
+  buy 200@1,211 (model buy-rate eta 1.3h), 23:28 darts sell 300K@30.
+  Observed: wine filled ~81% within ~4 min (far faster than model - best
+  bid captures instant-sell flow well above 10%); med helm burst to ~40%
+  in ~2 min then stalled (+1-2% over the next ~4 min - burst-then-queue,
+  so early % is not a sustainable rate); darts ~10% and flat between
+  samples. Lesson: do not extrapolate the first minutes; use checkpoint
+  deltas over ≥15 min, and expect med-helm-style mid-price items to stall
+  mid-fill. Queue-share 0.10 stays until ≥15-min rates say otherwise.
 
 ## 10. Sources
 

@@ -27,6 +27,12 @@ class Ledger:
                 state TEXT,
                 ts INTEGER
             );
+            CREATE TABLE IF NOT EXISTS checkpoints (
+                ts INTEGER NOT NULL,
+                slot INTEGER NOT NULL,
+                progress REAL NOT NULL,
+                complete INTEGER NOT NULL
+            );
         """)
         self.conn.commit()
         cols = {r[1] for r in self.conn.execute("PRAGMA table_info(offers)")}
@@ -84,6 +90,17 @@ class Ledger:
                                "fills": b[3]} for b in buys],
             "last_activity_ts": offers[-1][5] if offers else None,
         }
+
+    def record_checkpoint(self, slot: int, progress: float, complete: bool,
+                          ts: int | None = None) -> None:
+        self.conn.execute("INSERT INTO checkpoints VALUES (?,?,?,?)",
+                          (int(ts or time.time()), slot, float(progress), 1 if complete else 0))
+        self.conn.commit()
+
+    def last_checkpoint(self, slot: int) -> tuple | None:
+        return self.conn.execute(
+            "SELECT ts, progress, complete FROM checkpoints WHERE slot=? ORDER BY ts DESC LIMIT 1",
+            (slot,)).fetchone()
 
     def close(self) -> None:
         self.conn.close()
