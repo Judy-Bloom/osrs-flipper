@@ -122,6 +122,30 @@ def cmd_checkin(cfg: Config, args) -> None:
         client.close()
 
 
+def cmd_state(cfg: Config, args) -> None:
+    """Exact game state from the GE Bridge plugin (offers, fills,
+    inventory coins) — no vision, no mouse. Falls back to reporting
+    the laggy RuneLite-config reader when the plugin file is absent."""
+    from . import plugin_state as ps
+    st = ps.read_ge_bridge_state()
+    if st is None:
+        print("GE Bridge: no state file yet (plugin not installed/enabled?)")
+        print("RuneLite-config offers (laggy):", ps.read_offers()[:3])
+        return
+    print(f"GE Bridge state @ {st.get('timestampIso')} loggedIn={st.get('loggedIn')} "
+          f"coins={ps.ge_bridge_inventory_coins(st):,}")
+    offers = st.get("grandExchange", {}).get("offers", {})
+    for slot in ("0", "1", "2"):
+        o = offers.get(slot, {})
+        print(f"  slot {slot}: {o.get('state')} {o.get('itemName')} "
+              f"@{o.get('listedPrice')} filled {o.get('completedQuantity')}/"
+              f"{o.get('totalQuantity')} spent={o.get('spent')}")
+    print("recent events:")
+    for ev in ps.ge_bridge_events()[-args.limit:]:
+        print(f"  {ev.get('ts')} {ev.get('type')} slot={ev.get('slot')} "
+              f"{ev.get('item')} done={ev.get('done')} qty={ev.get('qty')} gp={ev.get('gp')}")
+
+
 def cmd_capture(cfg: Config, args) -> None:
     from .capture import ScreenCapture, find_window
     import cv2
@@ -238,6 +262,8 @@ def main() -> None:
         p = sub.add_parser(name); p.add_argument("--limit", type=int, default=20)
     sub.add_parser("stats")
     sub.add_parser("checkin")
+    p = sub.add_parser("state"); p.add_argument("--limit", type=int, default=8,
+                                                 help="recent GE Bridge events to show")
     p = sub.add_parser("capture"); p.add_argument("--out", default="flipper/debug/frame.png")
     p.add_argument("--region", nargs=4, type=int, metavar=("L", "T", "W", "H"))
     p = sub.add_parser("probe")
@@ -270,7 +296,7 @@ def main() -> None:
 
     cfg = _cfg(args)
     dispatch = {"prices": cmd_prices, "rank": cmd_rank, "stats": cmd_stats,
-                "checkin": cmd_checkin, "capture": cmd_capture,
+                "checkin": cmd_checkin, "state": cmd_state, "capture": cmd_capture,
                 "probe": cmd_probe, "run": cmd_run, "buy": cmd_buy, "sell": cmd_sell,
                 "flip": cmd_flip}
     dispatch[args.cmd](cfg, args)
