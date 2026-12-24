@@ -69,19 +69,32 @@ class InputController:
 
     # -- humanized movement --------------------------------------------------
     def move_to(self, x: int, y: int) -> None:
-        """WindMouse-ish: gravity toward target + random wind, jittered arrival."""
+        """WindMouse-ish: gravity toward target + random wind.
+
+        Wind fades out near the target (full-strength wind on short hops
+        made the cursor orbit/dart around the click point), short hops go
+        straight, and arrival is exact with no settling jitter."""
         sx, sy = self.position()
         dist = math.hypot(x - sx, y - sy)
-        steps = max(5, int(dist / random.uniform(6, 14) * self.speed))
+        if dist < 25:  # short hop: straight line, a few steps, no wind
+            steps = max(3, int(dist / 8))
+            for i in range(1, steps + 1):
+                self.assert_not_panicked()
+                t = i / steps
+                if not self.dry_run:
+                    self._move_abs(int(sx + (x - sx) * t), int(sy + (y - sy) * t))
+                    time.sleep(random.uniform(0.004, 0.010) / self.speed)
+            return
+        steps = max(8, int(dist / random.uniform(6, 14) * self.speed))
         cx, cy = float(sx), float(sy)
         vx = vy = 0.0
         for i in range(steps):
             self.assert_not_panicked()
-            # pull toward target, stronger near the end
             remaining = max(1.0, math.hypot(x - cx, y - cy))
-            pull = 2.5 if remaining > 40 else 1.2
-            vx += (x - cx) / remaining * pull + random.uniform(-1.5, 1.5)
-            vy += (y - cy) / remaining * pull + random.uniform(-1.5, 1.5)
+            pull = 2.5 if remaining > 40 else 1.5
+            wind = min(1.0, remaining / 80.0)  # fade wind out on approach
+            vx += (x - cx) / remaining * pull + random.uniform(-1.5, 1.5) * wind
+            vy += (y - cy) / remaining * pull + random.uniform(-1.5, 1.5) * wind
             vx *= 0.82; vy *= 0.82
             cx += vx; cy += vy
             if self.dry_run:
@@ -89,11 +102,8 @@ class InputController:
             else:
                 self._move_abs(int(cx), int(cy))
                 time.sleep(random.uniform(0.004, 0.012) / self.speed)
-        # small settling jitter around the target point
-        for _ in range(random.randint(1, 3)):
-            if not self.dry_run:
-                self._move_abs(int(x + random.uniform(-3, 3)), int(y + random.uniform(-3, 3)))
-            time.sleep(random.uniform(0.01, 0.04))
+        if not self.dry_run:
+            self._move_abs(int(x), int(y))  # exact arrival, no jitter
 
     def click(self, x: int, y: int) -> None:
         self.move_to(x, y)

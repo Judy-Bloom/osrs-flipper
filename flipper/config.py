@@ -33,6 +33,12 @@ class Config:
     min_hourly_volume: int = 500
     max_item_price: int = 2_000_000
     capital_gp: int = 1_000_000
+    # Slot economics: only 3 F2P slots, so a slot tied up for hours must
+    # carry real value and earn real gp/hour. Small or slow orders are
+    # refused (a 5-bones or 1-wine offer wastes a slot for pennies).
+    min_order_value_gp: int = 50_000
+    min_profit_per_slot_hour_gp: float = 1_000.0
+    assumed_queue_share: float = 0.10  # uncalibrated: our share of hourly flow
     # Conservative lower bound of inventory cash (observed 7191K stack).
     # Buy confirms are refused above this minus buffer, because the game
     # silently pulls shortfalls from the BANK (untouchable for this char).

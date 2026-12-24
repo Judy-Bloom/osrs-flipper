@@ -40,11 +40,44 @@ def cmd_rank(cfg: Config, args) -> None:
     finally:
         ledger.close()
     print(f"{len(results)} F2P candidates (margin>={cfg.min_margin_gp}gp, "
-          f">={cfg.min_margin_pct}%, hourly vol>={cfg.min_hourly_volume})")
+          f">={cfg.min_margin_pct}%, hourly vol>={cfg.min_hourly_volume}, "
+          f"order>={cfg.min_order_value_gp:,}gp, "
+          f">={cfg.min_profit_per_slot_hour_gp:,.0f}gp/slot-h)")
     for r in results[: args.limit]:
         print(f"  {r.name:35s} buy={r.buy_price:>9,} sell={r.sell_price:>9,} "
               f"margin={r.margin:>8,} ({r.margin_pct:.1f}%) vol/h={r.hourly_volume:>7,} "
-              f"limit={r.buy_limit} remaining={r.remaining_limit}")
+              f"limit={r.buy_limit} rem={r.remaining_limit}")
+        print(f"    slots: qty<={r.achievable_qty:,} value={r.order_value_gp:>10,}gp "
+              f"proj_profit={r.projected_profit_gp:>9,}gp eta={r.cycle_eta_h:.1f}h "
+              f"profit/slot-h={r.profit_per_slot_hour_gp:,.0f}gp "
+              f"(buyflow={r.low_vol_h:,}/h sellflow={r.high_vol_h:,}/h)")
+
+
+def cmd_stats(cfg: Config, args) -> None:
+    """Reflection snapshot: run at every session wrap. Flags slot-wasting
+    small orders and summarizes recorded fills; cadence in
+    docs/trading-strategy.md ('Reflection cadence')."""
+    from .ledger import Ledger
+    ledger = Ledger(cfg.db_path)
+    try:
+        r = ledger.reflection(cfg.min_order_value_gp)
+    finally:
+        ledger.close()
+    import datetime
+    last = (datetime.datetime.fromtimestamp(r["last_activity_ts"]).isoformat(sep=" ", timespec="minutes")
+            if r["last_activity_ts"] else "never")
+    print(f"offers: {r['offers_total']} (buy={r['offers_by_side']['buy']}, "
+          f"sell={r['offers_by_side']['sell']})  last activity: {last}")
+    print(f"recorded buy fills: {len(r['buys_recorded'])} item(s), "
+          f"{sum(b['gp_spent'] or 0 for b in r['buys_recorded']):,}gp spent")
+    for b in r["buys_recorded"]:
+        print(f"  buys item_id={b['item_id']}: qty={b['qty']} gp={b['gp_spent']:,} fills={b['fills']}")
+    print(f"SMALL ORDERS tying up slots (<{cfg.min_order_value_gp:,}gp): {len(r['small_orders'])}")
+    for o in r["small_orders"]:
+        print(f"  !! {o['side']} item_id={o['item_id']} qty={o['qty']} x {o['price']}gp = {o['value_gp']:,}gp")
+    print("REFLECT: (1) any slot still holding a small/slow order? abort+collect it. "
+          "(2) queue-share/ETA assumptions vs actual fills? adjust config. "
+          "(3) anything confirmed but never recorded/colllected? reconcile before trading.")
 
 
 def cmd_capture(cfg: Config, args) -> None:
@@ -74,6 +107,9 @@ def cmd_probe(cfg: Config, args) -> None:
 
 
 def cmd_buy(cfg: Config, args) -> None:
+    if args.qty * args.price < cfg.min_order_value_gp:
+        raise SystemExit(f"order value {args.qty * args.price:,}gp < slot floor "
+                         f"{cfg.min_order_value_gp:,}gp - refusing to tie up a slot on a small order")
     icon_file = None
     if args.item_id is not None:
         from .prices import PricesClient
@@ -124,6 +160,9 @@ def cmd_flip(cfg: Config, args) -> None:
     total = args.qty * args.buy_price
     if total > cfg.capital_gp:
         raise SystemExit(f"order total {total:,}gp exceeds capital cap {cfg.capital_gp:,}gp")
+    if total < cfg.min_order_value_gp:
+        raise SystemExit(f"order total {total:,}gp < slot floor {cfg.min_order_value_gp:,}gp "
+                         "- refusing to tie up a slot on a small order")
     client = GEClient(cfg)
     if not client.open():
         return
@@ -155,6 +194,7 @@ def main() -> None:
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name in ("prices", "rank"):
         p = sub.add_parser(name); p.add_argument("--limit", type=int, default=20)
+    sub.add_parser("stats")
     p = sub.add_parser("capture"); p.add_argument("--out", default="flipper/debug/frame.png")
     p.add_argument("--region", nargs=4, type=int, metavar=("L", "T", "W", "H"))
     p = sub.add_parser("probe")
@@ -185,7 +225,8 @@ def main() -> None:
     args = ap.parse_args()
 
     cfg = _cfg(args)
-    dispatch = {"prices": cmd_prices, "rank": cmd_rank, "capture": cmd_capture,
+    dispatch = {"prices": cmd_prices, "rank": cmd_rank, "stats": cmd_stats,
+                "capture": cmd_capture,
                 "probe": cmd_probe, "run": cmd_run, "buy": cmd_buy, "sell": cmd_sell,
                 "flip": cmd_flip}
     dispatch[args.cmd](cfg, args)

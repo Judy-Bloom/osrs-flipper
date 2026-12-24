@@ -486,6 +486,28 @@ single_loss_review_frac = 0.03; max_consecutive_losses = 3
 test_stage_caps = [1, 10, 50, None]
 ```
 
+## 9.5 Slot economics & reflection cadence (owner directive)
+
+Only 3 F2P slots exist, so a slot is a scarce asset, not a scratch pad:
+
+- **No small orders.** Every offer must clear `min_order_value_gp` (50k):
+  the 5-bones @50 (250 gp) and 1-wine @1,325 offers that sat at 0% were
+  aborted and collected; slots 0-2 were all freed 2026-12-23. The buy/flip
+  CLI refuses below-floor orders outright.
+- **No unlikely fills.** Ranking requires both-sides-fresh prints, fresh
+  volume buckets, and a minimum `profit_per_slot_hour` (modelled with an
+  assumed 10% queue share of directional flow - uncalibrated, see review
+  M4). Candidates are sorted by profit per slot-hour, not raw margin.
+- **Reflection cadence.** Run `python -m flipper.main stats` at every
+  session wrap: it lists recorded fills and flags any sub-floor orders.
+  At each wrap ask: (1) is any slot holding a small/slow/stale order?
+  abort + collect it now; (2) did actual fills match the ETA/share model?
+  adjust `assumed_queue_share`/thresholds if not; (3) is anything
+  confirmed-but-unrecorded or filled-but-uncollected? reconcile before
+  trading again. Weekly (or after any loss/stalled offer): re-read this
+  spec against the ledger, re-derive thresholds from observed fill times,
+  and re-check the legacy liquidation floors (darts, mitres).
+
 ## 10. Sources
 
 - [Grand Exchange — OSRS Wiki](https://oldschool.runescape.wiki/w/Grand_Exchange): F2P 3 slots / F2P buy-only restriction / unrestricted selling; matching and price-improvement rules; FIFO-ish same-price priority; 2% tax floor/cap and tax-exempt items; logged-out offer pause.

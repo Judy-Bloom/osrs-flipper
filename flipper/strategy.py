@@ -21,6 +21,14 @@ class Candidate:
     hourly_volume: int
     buy_limit: int | None
     remaining_limit: int | None
+    # slot economics (what one of the 3 F2P slots actually earns)
+    low_vol_h: int = 0
+    high_vol_h: int = 0
+    achievable_qty: int = 0
+    order_value_gp: int = 0
+    projected_profit_gp: int = 0
+    cycle_eta_h: float = 0.0
+    profit_per_slot_hour_gp: float = 0.0
 
 
 def rank(mapping: dict[int, ItemMapping], latest: dict[int, Latest],
@@ -43,14 +51,23 @@ def rank(mapping: dict[int, ItemMapping], latest: dict[int, Latest],
         if not all(0 <= now - ts <= max_age for ts in (lat.high_time, lat.low_time)):
             continue
         oh = one_hour.get(item_id) if one_hour else None
-        bucket = oh or five_min.get(item_id)
-        # Allow one completed bucket plus one interval for publication.
-        # Never mask a stale hourly record with a short-lived 5m spike.
-        interval = 3600 if oh else 300
-        if (bucket is None or bucket.timestamp is None
-                or not 0 <= now - bucket.timestamp <= 2 * interval):
+        fm = five_min.get(item_id)
+        # Freshest valid bucket wins. /1h lags publication (observed ~2.4h
+        # at bucket start), so a stale /1h must not mask a fresh /5m - the
+        # both-sides <=24h gate above is the anti-stale guard. Prefer /1h
+        # when it is fresh (sustained volume over a 5m spike).
+        def _fresh(b, interval):
+            return (b is not None and b.timestamp is not None
+                    and 0 <= now - b.timestamp <= 2 * interval)
+        if _fresh(oh, 3600):
+            bucket, scale = oh, 1
+        elif _fresh(fm, 300):
+            bucket, scale = fm, 12
+        else:
             continue
-        hourly_vol = (bucket.high_volume + bucket.low_volume) * (1 if oh else 12)
+        low_vol_h = bucket.low_volume * scale   # instant-sell prints /h
+        high_vol_h = bucket.high_volume * scale  # instant-buy prints /h
+        hourly_vol = low_vol_h + high_vol_h
         # GE takes a 2% tax on the seller, floored per item, capped 5M/item
         # (so <50gp sales are untaxed). Margin must be net of tax.
         tax = min(lat.high // 50, 5_000_000)
@@ -67,7 +84,29 @@ def rank(mapping: dict[int, ItemMapping], latest: dict[int, Latest],
             remaining = m.limit - ledger.bought_in_window(item_id)
             if remaining <= 0:
                 continue
+        # --- slot economics: qty we could actually run in one slot ---
+        qty_cap = remaining if remaining is not None else (m.limit or 0)
+        by_capital = cfg.capital_gp // lat.low
+        qty = min(qty_cap, by_capital) if qty_cap else by_capital
+        if qty <= 0:
+            continue
+        order_value = qty * lat.low
+        if order_value < cfg.min_order_value_gp:
+            continue  # too small to deserve one of only 3 slots
+        # Fill ETA at an assumed queue share of directional flow; a side
+        # with no flow means the leg may never fill -> huge ETA -> rejected
+        # by the profit-per-slot-hour floor below.
+        share = cfg.assumed_queue_share
+        buy_eta = qty / max(1.0, share * low_vol_h)
+        sell_eta = qty / max(1.0, share * high_vol_h)
+        cycle_h = buy_eta + sell_eta
+        projected = qty * margin
+        profit_per_slot_h = projected / cycle_h if cycle_h > 0 else 0.0
+        if profit_per_slot_h < cfg.min_profit_per_slot_hour_gp:
+            continue
         out.append(Candidate(item_id, m.name, lat.low, lat.high, margin,
-                             margin_pct, hourly_vol, m.limit, remaining))
-    out.sort(key=lambda c: (c.margin * min(c.hourly_volume, 100_000)), reverse=True)
+                             margin_pct, hourly_vol, m.limit, remaining,
+                             low_vol_h, high_vol_h, qty, order_value,
+                             projected, cycle_h, profit_per_slot_h))
+    out.sort(key=lambda c: c.profit_per_slot_hour_gp, reverse=True)
     return out

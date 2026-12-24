@@ -60,6 +60,7 @@ QTY_MORE_BTN = (400, 420)      # quantity '...' button -> "How many do you wish 
 SELL_ALL_QTY_BTN = (335, 420)  # sell-setup 'All' button (full stack qty, no typing)
 PRICE_MORE_BTN = (695, 420)    # price '...' button (assumed same entry pattern)
 CONFIRM_BTN = (477, 552)
+ABORT_BTN = (650, 530)         # red X on offer-status screen (aborts; no confirm dialog)
 OFFER_ITEM_BOX = (755, 550)    # item box on offer-status screen (collects items to inventory)
 OFFER_COINS_BOX = (825, 550)   # coins box on offer-status screen (collects coins to inventory)
 LOGIN_OK_BTN = (705, 560)      # "You were disconnected" [Ok]
@@ -306,6 +307,24 @@ class GEClient:
             return state
         return self.wait_for_state(State.GE_OPEN)
 
+    def abort_offer(self, slot_index: int) -> State:
+        """Abort an open offer and collect everything back to inventory:
+        view -> red X (no confirm dialog) -> item box -> coins box (buy
+        refunds land in the first box too; clicking both is harmless) ->
+        back. Verified live 2026-12-23 on bones/wine sell offers and a
+        mis-priced wine buy. Use to free slots from small/stale offers."""
+        self._check_usable_slot(slot_index)
+        state = self.view_offer(slot_index)
+        if state is not State.GE_OFFER:
+            return state
+        self.click_frame(*ABORT_BTN)
+        time.sleep(1.2 if not self.input.dry_run else 0.0)
+        self.click_frame(*OFFER_ITEM_BOX)
+        time.sleep(0.8 if not self.input.dry_run else 0.0)
+        self.click_frame(*OFFER_COINS_BOX)
+        time.sleep(0.8 if not self.input.dry_run else 0.0)
+        return self.back()
+
     def back(self) -> State:
         """Click the setup/offer back arrow (returns to the slot list)."""
         self.click_frame(*BACK_BTN)
@@ -369,7 +388,9 @@ class GEClient:
                     print(f"  !! missing {label} prompt; stopping before input")
                     return False
             elif not self.input.dry_run:
-                time.sleep(0.8)
+                # Price box needs real settle time: a 0.8s pause once dropped
+                # the first digit (1211 -> 211) on a live wine buy.
+                time.sleep(1.8)
             print(f"  type {label}={value} + Enter")
             self.input.type_text(f"{value}\n")
             time.sleep(0.5 if not self.input.dry_run else 0.0)
@@ -472,7 +493,7 @@ class GEClient:
         from .ledger import Ledger
         ledger = Ledger(self.cfg.db_path)
         try:
-            ledger.log_offer(item_id, side, price, "confirmed")
+            ledger.log_offer(item_id, side, price, "confirmed", qty=quantity)
             print(f"  ledger: logged {side} qty={quantity} price={price} id={item_id}")
         finally:
             ledger.close()
