@@ -6,9 +6,11 @@ Shared project instructions for AI agents. Keep this file short and current.
 
 OSRS Grand Exchange auto-flipper bot (Python, RuneLite retro small-box window,
 color/template vision + SendInput, dry-run by default). Lives outside OneDrive
-like `sportswhatsupwiththat`; destined for a VM. F2P-first. Buy-offer flow
-(slot -> search -> qty/price -> Confirm) is live-verified; sell/collect,
-OCR item selection, and the ranked flip loop are not yet wired.
+like `sportswhatsupwiththat`; destined for a VM. F2P-first. Buy, sell, and
+collect-offer flows are live-verified end-to-end (ledger recording on
+confirm); OCR item/slot reading and the ranked flip loop are not yet wired.
+F2P character: only GE slots 1-3 (idx 0-2) are usable; offers confirmed from
+inventory cash only, bank untouched (offer-view collect lands in inventory).
 
 ## Commands
 

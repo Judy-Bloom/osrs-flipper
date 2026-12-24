@@ -80,7 +80,22 @@ def cmd_buy(cfg: Config, args) -> None:
         state = client.setup_buy_offer(args.item, args.qty, args.price,
                                        slot_index=args.slot,
                                        result_index=args.result,
-                                       confirm=args.confirm)
+                                       confirm=args.confirm,
+                                       item_id=args.item_id)
+        print(f"final state={state.value}")
+    finally:
+        client.close()
+
+
+def cmd_sell(cfg: Config, args) -> None:
+    client = GEClient(cfg)
+    if not client.open():
+        return
+    try:
+        state = client.setup_sell_offer(args.inv, args.qty, args.price,
+                                        slot_index=args.slot,
+                                        confirm=args.confirm,
+                                        item_id=args.item_id)
         print(f"final state={state.value}")
     finally:
         client.close()
@@ -115,11 +130,19 @@ def main() -> None:
     p.add_argument("--slot", type=int, default=0, help="empty GE slot 0-7")
     p.add_argument("--result", type=int, default=0, help="search result cell 0-5")
     p.add_argument("--confirm", action="store_true", help="actually click Confirm (default: stop before it)")
+    p.add_argument("--item-id", type=int, default=None, help="wiki item id, for ledger buy-limit tracking")
+    p = sub.add_parser("sell")
+    p.add_argument("--inv", type=int, required=True, help="inventory slot index (0=top-left, row-major)")
+    p.add_argument("--qty", type=int, required=True)
+    p.add_argument("--price", type=int, required=True, help="price per item")
+    p.add_argument("--slot", type=int, default=0, help="empty GE slot 0-7")
+    p.add_argument("--confirm", action="store_true", help="actually click Confirm (default: stop before it)")
+    p.add_argument("--item-id", type=int, default=None, help="wiki item id, for ledger offer log")
     args = ap.parse_args()
 
     cfg = _cfg(args)
     dispatch = {"prices": cmd_prices, "rank": cmd_rank, "capture": cmd_capture,
-                "probe": cmd_probe, "run": cmd_run, "buy": cmd_buy}
+                "probe": cmd_probe, "run": cmd_run, "buy": cmd_buy, "sell": cmd_sell}
     dispatch[args.cmd](cfg, args)
 
 

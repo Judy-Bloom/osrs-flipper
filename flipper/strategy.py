@@ -35,7 +35,9 @@ def rank(mapping: dict[int, ItemMapping], latest: dict[int, Latest],
         hourly_vol = 0
         if fm:
             hourly_vol = (fm.high_volume + fm.low_volume) * 12  # 5m buckets -> hourly
-        margin = lat.high - lat.low
+        # GE takes a 2% tax on the sell price (verified in-game: 250 -> 245),
+        # so margin must be net of tax or thin flips look profitable when not.
+        margin = (lat.high - int(lat.high * 0.02)) - lat.low
         margin_pct = (margin / lat.low) * 100 if lat.low else 0.0
         if margin < cfg.min_margin_gp or margin_pct < cfg.min_margin_pct:
             continue
