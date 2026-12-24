@@ -151,7 +151,10 @@ class Supervisor:
         state = self.client.collect_offer(slot)
         if state is not State.GE_OPEN:
             return f"slot {slot}: collect of {name} failed (state={state.value}); not selling"
-        self._wait_bridge(lambda: self._bridge_inventory_slot(item_id) is not None)
+        # Bridge inventory section can lag offers by up to a heartbeat
+        # (30s) - observed live 2026-12-24: steel collected but absent
+        # from inventory items for >20s while offers/coins updated.
+        self._wait_bridge(lambda: self._bridge_inventory_slot(item_id) is not None, 45.0)
         inv_slot = self._bridge_inventory_slot(item_id)
         if inv_slot is None:
             return (f"slot {slot}: collected {name} but Bridge inventory locate "
