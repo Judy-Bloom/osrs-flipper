@@ -242,6 +242,21 @@ def cmd_flip(cfg: Config, args) -> None:
         client.close()
 
 
+def cmd_trade(cfg: Config, args) -> None:
+    """Standalone supervised loop: GE Bridge state -> collect/sell legs ->
+    ranked buys into empty slots. Dry-run unless --live. PIN (if the pad
+    appears) comes from the --pin-env env var, never from config/argv."""
+    from .supervisor import Supervisor
+    client = GEClient(cfg)
+    if not client.open():
+        return
+    try:
+        sup = Supervisor(cfg, client, poll_s=args.poll_seconds, pin_env=args.pin_env)
+        sup.run(iterations=1 if args.once else args.iterations)
+    finally:
+        client.close()
+
+
 def cmd_run(cfg: Config, args) -> None:
     client = GEClient(cfg)
     if not client.open():
@@ -268,6 +283,11 @@ def main() -> None:
     p.add_argument("--region", nargs=4, type=int, metavar=("L", "T", "W", "H"))
     p = sub.add_parser("probe")
     p = sub.add_parser("run"); p.add_argument("--iterations", type=int, default=None)
+    p = sub.add_parser("trade", help="supervised standalone loop (dry-run unless --live)")
+    p.add_argument("--iterations", type=int, default=None, help="cycles to run (default: forever)")
+    p.add_argument("--once", action="store_true", help="single cycle then exit")
+    p.add_argument("--poll-seconds", type=float, default=15.0, help="seconds between cycles")
+    p.add_argument("--pin-env", default="OSRS_GE_PIN", help="env var holding the GE PIN (never stored)")
     p = sub.add_parser("buy")
     p.add_argument("--item", required=True, help="search text, e.g. bones")
     p.add_argument("--qty", type=int, required=True)
@@ -297,7 +317,7 @@ def main() -> None:
     cfg = _cfg(args)
     dispatch = {"prices": cmd_prices, "rank": cmd_rank, "stats": cmd_stats,
                 "checkin": cmd_checkin, "state": cmd_state, "capture": cmd_capture,
-                "probe": cmd_probe, "run": cmd_run, "buy": cmd_buy, "sell": cmd_sell,
+                "probe": cmd_probe, "run": cmd_run, "trade": cmd_trade, "buy": cmd_buy, "sell": cmd_sell,
                 "flip": cmd_flip}
     dispatch[args.cmd](cfg, args)
 
