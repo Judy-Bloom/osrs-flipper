@@ -33,6 +33,11 @@ class Config:
     min_hourly_volume: int = 500
     max_item_price: int = 2_000_000
     capital_gp: int = 1_000_000
+    # Conservative lower bound of inventory cash (observed 7191K stack).
+    # Buy confirms are refused above this minus buffer, because the game
+    # silently pulls shortfalls from the BANK (untouchable for this char).
+    inventory_cash_gp: int = 7_000_000
+    cash_buffer_gp: int = 100_000
 
     # Prices API (v2; v1 may be removed. Poll bulk endpoints at most every
     # 2-5 min; never loop ?id= over all items)

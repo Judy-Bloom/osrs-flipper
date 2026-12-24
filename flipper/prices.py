@@ -31,6 +31,7 @@ class FiveMin:
     avg_low: float | None
     high_volume: int = 0
     low_volume: int = 0
+    timestamp: int | None = None  # UTC bucket start, shared by the response
 
 
 # Same aggregate shape as FiveMin, from the /1h endpoint (official).
@@ -71,11 +72,14 @@ class PricesClient:
         }
 
     def _aggregates(self, path: str) -> dict[int, FiveMin]:
-        raw = self._get(path).get("data", {})
+        response = self._get(path)
+        raw = response.get("data", {})
+        ts = response.get("timestamp")
         return {
             int(k): FiveMin(avg_high=v.get("avgHighPrice"), avg_low=v.get("avgLowPrice"),
                             high_volume=int(v.get("highPriceVolume") or 0),
-                            low_volume=int(v.get("lowPriceVolume") or 0))
+                            low_volume=int(v.get("lowPriceVolume") or 0),
+                            timestamp=ts if type(ts) is int else None)
             for k, v in raw.items()
         }
 

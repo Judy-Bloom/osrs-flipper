@@ -1,8 +1,9 @@
 # Trading Strategy Spec — F2P GE Flipper
 
-Status: implementable spec for `flipper/strategy.py` and `flipper/ge.py::flip_cycle`
-(no code changes in this document). Numbers below are defaults; live tuning goes in
-`Config`. Mechanics marked with links are from the OSRS Wiki / official update posts.
+Status: proposed strategy. Keep unattended trading and automatic liquidation disabled.
+The supervised flow checks a configured cash bound, not fresh inventory or setup
+totals. Exact offer reads, cancellation, inventory reconciliation and durable recovery
+are prerequisites for automation. Numbers below are proposed defaults.
 
 ## 0. Scope and current state (23 Dec 2026)
 
@@ -18,12 +19,12 @@ Status: implementable spec for `flipper/strategy.py` and `flipper/ge.py::flip_cy
   | Item | Qty | Limit | Latest high / low | 1h vol (high/low) | Tax note |
   |---|---|---:|---|---|---|
   | Adamant dart (810, stackable) | 300,000 | 11,000 | 30 / 29 | 347,997 / 68,042 | `floor(0.02*30)=0` → untaxed |
-  | Ancient mitre (12203, noted) | 100 | 8 | 20,000 / 16,124 | 2 / 3 | taxed ~399/unit at 20k |
-  | Bones (526, noted) | 5 (offered @50 in slot 0) | 3,000 | 44 / 42 | 11,423 / 3,940 | untaxed |
+  | Ancient mitre (12203, noted) | 100 | 8 | 20,000 / 16,124 | 2 / 3 | 400/unit at 20k |
+  | Bones (526, noted) | 5 (offered @50 in slot 0) | 3,000 | 44 / 42 | 11,423 / 3,940 | 1/unit at 50 under ordinary tax |
 
-  The slot-0 Bones offer at 50 gp is above the 44 gp high and cannot fill soon:
-  abort and collect the 5 bones (owner decision: hold in inventory vs instant-sell
-  at bid; do NOT relist at 43 - our cost basis is 45). Snapshot values are
+  Reconcile slot 0 before acting: the Bones offer may have filled since the snapshot.
+  Five bones cost 225 gp at 45 each; selling all at 42 returns 210 gp.
+  Hold any remainder unless the owner approves a sale below basis. Snapshot values are
   illustrative only; always use live `/latest` + `/1h`.
 - Schedule: owner awake ~12h/day in supervised ~30-min bursts (real cursor shared,
   F9 panic); ~12h sleep with nobody at the keyboard. Offers do not expire, but if the
@@ -39,24 +40,32 @@ Status: implementable spec for `flipper/strategy.py` and `flipper/ge.py::flip_cy
 - **Net and breakeven**:
 
   ```python
-  TAX_EXEMPT = {...}  # mapping ids of exempt items; at minimum keep floor math exact
-  def tax(p):  return 0 if p < 50 or p in TAX_EXEMPT else min((p * 2) // 100, 5_000_000)
-  def net(p):  return p - tax(p)
-  # sell price with identical net to an exact multiple of 50 but 1 gp more competitive
-  def norm(p): return p - 1 if p >= 50 and p % 50 == 0 else p
-  def breakeven(b):
-      p = max(b, math.ceil(b / 0.98))
-      while net(p - 1) >= b: p -= 1
-      return p
+  TAX_EXEMPT = set()  # populate from verified item IDs before relying on exemptions
+  def tax(item_id, p):
+      return 0 if item_id in TAX_EXEMPT else min(p // 50, 5_000_000)
+  def net(item_id, p):
+      return p - tax(item_id, p)
+  def norm(item_id, p):
+      return p - 1 if p > 1 and net(item_id, p-1) == net(item_id, p) else p
+  def breakeven(item_id, b):
+      lo, hi = b, b + 5_000_000
+      while lo < hi:
+          mid = (lo + hi) // 2
+          if net(item_id, mid) >= b: hi = mid
+          else: lo = mid + 1
+      return lo
   ```
-  `ceil(buy / 0.98)` is safe (within ~1 gp); exact check: buy 100 → sell 102 nets 100
-  (`102 - 2`); buy 50 → sell 51 nets 50 (`51 - 1`). Listing a sell at `50k` and
-  `50k-1` yields the same net proceeds, so `norm()` is free queue priority.
+  Below, helper calls omit the current item's ID for brevity. Ordinary tax:
+  buy 100 → sell 102 nets 100; buy 50 → sell 51 nets 50. Both 20,000 and
+  19,999 net 19,600. A lower quote cannot guarantee queue priority. Never
+  decrement exempt prices or prices where the fee stays capped after decrement.
 - **Buy limits**: per item per 4h window **anchored at the first purchase**; the
   window resets completely 4h after that first purchase, not per unit. Some families
   share a connected limit ([Buying limits](https://oldschool.runescape.wiki/w/Grand_Exchange/Buying_limits)).
-  `Ledger.bought_in_window()` already implements anchored windows; the bot records
-  full offer qty at Confirm (conservative). Treat `mapping.limit is None` as unknown
+  `Ledger.bought_in_window()` replays anchored windows. Confirm logs an offer only;
+  `flip_cycle` records quantity at detected completion, potentially later than first
+  purchase. Partial fills, manual buys and timeouts need separate reconciliation.
+  Treat `mapping.limit is None` as unknown
   and rely on flow/cash caps; for variants (doses, `(p)`, etc.) count all family buys
   against the family's smallest limit and never hold two variants at once.
 - **Matching / price**: trade occurs when buy ≥ sell at the **pre-existing offer's
@@ -76,9 +85,10 @@ Status: implementable spec for `flipper/strategy.py` and `flipper/ge.py::flip_cy
   `high` and `low` are quoted as `H` and `L` below; `Vb = low_volume`,
   `Vs = high_volume` (per hour); `avgH = avgHighPrice`, `avgL = avgLowPrice`.
 - **Accounting definitions**:
-  - `I` = trading equity = liquid inventory coins + remaining cost of open buy offers
-    + cost basis of held F2P flip positions (legacy items excluded until sold; their
-    proceeds raise `I` when collected).
+  - `I` = trading equity = liquid inventory coins + reserved unfilled buy cost
+    + pending refunds + uncollected flip sale proceeds + cost of unsold F2P holdings
+    (including uncollected purchases and listed sells; count each once).
+    Legacy proceeds raise `I` only when collected.
   - `m = net(S) - B` per unit for our posted buy `B` / sell `S`.
   - `R` = remaining buy limit = `mapping.limit - ledger.bought_in_window(item_id)`.
 
@@ -93,7 +103,9 @@ Status: implementable spec for `flipper/strategy.py` and `flipper/ge.py::flip_cy
    newer side age.
 2. **Liquidity**: total 1h volume `Vb + Vs` < **500** (awake) / **1000** (sleep);
    either directional side `Vb` or `Vs` < **100**/h (awake) / **250**/h (sleep). If
-   `/1h` is missing, fall back to `5m × 12` marked low-confidence (awake only).
+    `/1h` is missing, fall back to `5m × 12` marked low-confidence (awake only).
+    Reject missing, future or old bucket timestamps (>2h hourly, >10min five-minute).
+    Never replace a stale hourly record with a five-minute burst.
 3. **Huge spread on thin volume**: `(H - L) / L > 20%` AND `Vb + Vs < 2000`/h
    (awake) or `< 5000`/h (sleep). Reject.
 4. **Print spike / outlier**: when `avgH`/`avgL` exist with non-zero side volume,
@@ -117,19 +129,20 @@ non-positive or `R <= 0`.
 
 ### 2.3 Fill-time and queue-share model
 
-We never see the order book; model our capture share of directional flow:
+We never see the order book. Shares and fill horizons are uncalibrated scenarios.
+`L/H` are independent historical prints; neither passive placement nor a fill is guaranteed.
 
 | Offer posture | Awake share | Sleep share |
 |---|---:|---:|
 | Join best bid/ask (`B=L` / `S=norm(H)`) | 0.10 | 0.10 |
 | Penny (`B=L+1` / `S=norm(H-1)`) | 0.25 | 0.15 |
-| Cross (taker, exit only) | instant, `T=0.01h` | — |
+| Cross attempt (exit only) | unknown; track until collected | — |
 
 ```text
 T_b     = Q / max(1, share_b * Vb)        # hours to fill our buy qty Q
 T_s     = Q / max(1, share_s * Vs)        # hours to fill our sell qty Q
 T_cycle = T_b + T_s + 0.08h               # 5 min overhead for collect/relist
-rate_h  = min(Q / T_cycle, R / 4)         # sustainable units/hour (omit R/4 if R is None)
+rate_h  = min(Q / T_cycle, R / 4)         # rough cap; use actual reset time when known
 E_gph   = rate_h * m                      # expected gp/hour per slot
 E_roi_h = E_gph / (Q * B)                 # hourly return on tied capital
 cycle_profit = Q * m
@@ -141,13 +154,15 @@ cycle_profit = Q * m
 fill time) after the first live week.
 
 **Sleep-buy score** (single overnight leg; exit is next morning): with
-`m_s = net(norm(H-1)) - B_s`, rank by expected overnight profit `Q_sleep * m_s`,
+`m_s = net(norm(H-1)) - B_s`, rank by projected full-fill profit `Q_sleep * m_s`,
 require `T_b ≤ 8h` so the offer likely fills well before wake,
 `Q_sleep * m_s ≥ 10,000 gp`; tie-break faster `T_b`.
 
-Sanity example: `Vb=Vs=2000/h, L=500, H=530` → `S=529`, `net=519`, `B=501`,
-`m=18` (3.6% of B); `Q_awake=125`; `T_b=T_s=0.25h`; `T_cycle=0.58h`;
-`rate=215/h`; `E_gph≈3,870 gp/h`, capital tied 62.6k gp.
+Sanity example (ordinary tax, full stage, caps nonbinding): `Vb=Vs=2000/h,
+L=500, H=565` → `S=564`, `net=553`, `B=501`, `m=52` (10.38% of B);
+`Q_awake=125`; `T_b=T_s=0.25h`; `T_cycle=0.58h`; `rate≈215.52/h`;
+`E_gph≈11,207 gp/h`, cycle profit 6,500 gp, capital 62,625 gp.
+This takes 34.8 minutes under the assumptions; downsize or skip for shorter sessions.
 
 ## 3. Pricing rules
 
@@ -155,25 +170,25 @@ Given fresh `L`, `H` and required margin `m_req(B) = max(50, ceil(pct * B))`
 (`pct = 2%` awake, `5%` sleep):
 
 ```text
-S = norm(H - 1)                              # always undercut ask by 1
+S = norm(H - 1)                              # 1 or 2 below the last high print
 B = L + 1  if net(S) - (L + 1) >= m_req(L + 1)   # penny the bid
     L      elif net(S) - L     >= m_req(L)        # else join the bid
     else REJECT
 ```
 
 - **Default is passive queue-join/pennying.** Never cross the spread to open a
-  position: instant-buying at `H` and reselling at ≤ `H` nets `-tax(H) < 0` before
+  position: instant-buying at `H` and reselling at ≤ `H` nets at most `-tax(H) ≤ 0` before
   price movement, i.e. it is a directional bet, not a flip. Buying at ask is
   forbidden; buying above `L+1` is forbidden.
-- **Crossing the spread is exit-only**: instant-sell at `L` (post sell ≤ L; fills at
-  resting bid price) to abort a stale/losing position or liquidate legacy items. It
-  is deliberately allowed to "eat the spread" under the stops in §8.
+- **Crossing the spread is exit-only**: a sell limit at `L` may rest or partially
+  fill. Track the remainder; stop for review after one unsuccessful reprice.
+  Legacy sales follow §5.2 exclusively.
 - **Awake**: `B = L+1` (overbid 1 gp) if the 2% net margin survives, else `B = L`;
   `S = norm(H-1)` (undercut 1 gp; `norm` also handles the exact-multiple-of-50 case).
   Place at computed integer prices via typed entry, not percentage buttons.
 - **Sleep**: same quote rule, but margin must survive **5%**. Prefer `L+1` for queue
   priority; fall back to `L` if needed for the 5% cushion; otherwise reject. For
-  held items / legacy sells, `S = norm(H-1)`; if the held item is at a loss under
+  held F2P flips, `S = norm(H-1)`; if the held item is at a loss under
   that price, do not list — apply §8 exit.
 - **`-X% / +X%` buttons**: never used as the source of truth. They step from the
   guide price by fixed percentages and can leave a non-competitive or unsafe price
@@ -218,8 +233,9 @@ T_b = Q / max(1, share_b * Vb); require T_b <= 8h
   cap **50**, stage 3 cap `∞` (formula). Promote only after a clean round trip
   (buy fill → collect → sell fill → collect, realized PnL ≥ 0, no errors); demote to
   0 on any error, stop-out, or 7 days idle. `stage_cap` applies in both modes.
-  **Sleep buys require stage ≥ 1** (at least one clean awake round trip at qty 10)
-  and are capped by stage until promoted. Ramp trades are exempt from the minimum
+  **Sleep buys require stage ≥ 2** and a recorded clean awake round trip of ≥10 units
+  since the last reset. Stage caps and all sleep minimums still apply.
+  Only awake ramp trades are exempt from the minimum
   profit floor (qty 1 can be worth it to verify icon match and flows), and still
   obey all bank/cash guards.
 - Held-position sell qty: `min(held_qty, floor(share_s * Vs * 8h))` for sleep; awake
@@ -242,33 +258,27 @@ item/family. Completed offers must be collected before the slot is reused.
   4. new top-ranked candidate from §2.
 - At most one slot per item; skip a candidate whose item is already held/open.
 
-### 5.2 Legacy inventory plan (sell-only members items)
+### 5.2 Legacy inventory plan (owner-approved, sell-only)
 
-Free the slot first: **slot 0 Bones 5 @ 50** → abort via offer view, collect 5 bones
-into inventory (215 gp is noise; do not relist below our 45 gp cost basis without
-an explicit owner decision). Then:
+Reconcile Bones per §0 before reusing slot 0. Collect only actual proceeds and
+returned items via the offer view. Verify the slot is empty.
 
-1. **Adamant darts (300,000) — liquidate first, high confidence.** List all 300,000
-   at **30 gp** in one slot during the first awake session (stackable, one slot;
-   `tax(30) = 0`). At ~348k high-side volume/h this is <1h of one side's flow; expect
-   fill within minutes-to-hours if near front of the 30 queue. If progress < 20%
-   after 20–30 min, abort and relist at **29** (crosses bids; nets 8.7M vs 9.0M at
-   30; `tax(29) = 0`, no reason to sit unfilled). Leave the offer resting at 30
-   overnight if unfinished (counts as the one legacy slot); collect proceeds via
-   offer-view coins box on wake. Note 1h avg high 32.07 > latest 30 → price is
-   drifting down, do not ask above 30.
-2. **Ancient mitre (100) — one-night attempt, then eat the spread.** Book is ~2–3
-   trades/h; 100 units would take days to clear passively. Put the whole noted
-   stack in the **one legacy slot for at most one night** at **19,999**
-   (`net = 19,600`; all 100 would yield ~1.96M). On wake: if fill ≥ 25% keep the
-   remainder listed one more night; if fill < 25% (likely), abort and **instant-sell
-   the remainder at the bid** (`L ≈ 16,124`, `net ≈ 15,802`, ~1.58M) to free the
-   slot. Do not park a slot for days chasing the extra ~3.8k/unit: slot opportunity
-   cost in active flipping exceeds it, and tiny-volume members items are easy to
-   misprice/manipulate. If the night's slots are needed for better sleep offers,
-   dump the mitres immediately during the awake session instead.
-3. Proceeds raise `I` from ~7.2M to ~17–18M; caps in §4 scale automatically, and
-   `per_item_cap` hits its 2M hard cap. Never place a buy offer on a members item.
+Legacy mode is manual and disabled by default. Only the two holdings below qualify.
+Require owner approval of item, remaining quantity, price floor, maximum discount
+and duration (including overnight permission). Use at most one of slots 0–2.
+This section overrides ordinary flip margin, liquidity, ETA and automatic exit
+rules for these sells only, including during handoff and wake. Identity, fresh
+data, inventory capacity, collection, slot and bank safeguards always apply.
+On stale data, uncertain fills or expired approval, pause for owner review.
+
+1. **Adamant darts (810, up to 300,000).** At 30 gp, full proceeds are 9M.
+   At 10% of 347,997 units/h the modeled duration is 8.62h. A move to 29
+   sacrifices up to 300,000 gp. Never automatically reprice on slow progress.
+2. **Ancient mitres (12203, up to 100).** At 19,999 net is 19,600 each.
+   At two high-side units/h, 12h represents 24 units at full capture or 2.4
+   at 10%. Allow multiple sessions. The 16,124 print shows no available depth;
+   at that price net is 15,802, a potential 379,800 gp discount across 100.
+   Never automatically dump the remainder or assume a free slot on wake.
 
 ### 5.3 Sleep allocation (pre-bed)
 
@@ -277,8 +287,7 @@ Fill slots in priority order until 3 slots or exposure caps bind:
 1. **Held F2P items** (from late fills/buys): sell at `S = norm(H-1)` if
    `net(S) ≥ basis` and `T_s ≤ 8h` (list partial qty if needed). These take priority
    over opening new overnight risk.
-2. **One legacy sell slot max**: darts remainder @30 first; mitres only if darts
-   are done and a slot is otherwise unfilled.
+2. **One legacy sell slot max**, only with explicit overnight approval per §5.2.
 3. **Sleep-buy candidates** ranked by `Q_sleep * m_s`, distinct items/families,
    until slots are full, `total_committed ≤ 0.40 * I`, and every offer passes the
    hard cash check in §8. No qualifying candidate → leave the slot empty.
@@ -293,7 +302,8 @@ Fill slots in priority order until 3 slots or exposure caps bind:
    ledger and re-measure liquid coins → `I`.
 2. Refresh `/latest` + `/1h`; do not place offers on data older than the placement
    freshness limits. Re-rank with sleep thresholds (margin ≥5%, sleep volume
-   thresholds, no falling knife, `T_b ≤ 8h`, `Q_sleep*m_s ≥ 10k`, stage ≥1).
+   thresholds, no falling knife, `T_b ≤ 8h`, `Q_sleep*m_s ≥ 10k`, stage ≥2
+   and a verified awake round trip of ≥10 units since the last reset).
 3. Place sleep offers per §5.3 using `setup_buy_offer(..., confirm=True)` /
    `setup_sell_offer(..., confirm=True)` without waiting. Persist slot plan
    (`slot, item_id, side, qty, price, placed_at, ref_L, ref_H, mode=sleep`).
@@ -319,8 +329,8 @@ several days logged out ([GE page](https://oldschool.runescape.wiki/w/Grand_Exch
      view boxes. Exit per §8 (unit basis `c` = fill price): if
      `net(norm(H-1)) ≥ c`, list sell immediately at awake `S`; if the per-unit
      deficit is ≤ `max(1% * c, 2 gp)`, join the ask once (`S = norm(H)`) for the
-     current session then flatten; otherwise instant-sell at bid (`L`) and log
-     realized loss. Never hold and hope.
+      current session then attempt exit; otherwise offer at `L` under §8.
+      Log only executed quantities and reconcile the remainder.
    - **Completed sell**: collect coins via offer-view coins box, log PnL, free slot.
    - **Partial buy**: if thesis intact (fresh `L > B*0.98`, fresh `H ≥ 0.97*S_plan`,
      margin ≥ awake floor, prints fresh), leave the remainder working; else abort the
@@ -356,9 +366,10 @@ actions do read-only screen captures for polling and leave the cursor alone.
     `fill_timeout_s=600` per leg (not 1800; 60 min does not fit a 30-min burst); for
     2–3 slots run a non-blocking 3-slot state machine using the same primitives.
   - **Babysit fills** while an offer's `ETA ≤ 10 min` (`babysit_budget_s=600`):
-    poll `slot_progress` every 20s (read-only); when progress ≥ 0.99, collect via
+    poll every 20s (read-only); require a fully green bar on `GE_OPEN`, collect via
     offer view (item box then coins box for refund), locate the one new inventory
-    cell, list sell at `S = norm(H-1)`; when the sell fills, collect coins and
+    cell and verify the slot is empty before selling at `S = norm(H-1)`.
+    When the sell fills, collect coins, verify the actual sell slot is empty and
     redeploy in the next best candidate. Never leave a filled buy un-sold while
     awake.
   - **Stop hovering / step away from a slot**: if an offer hasn't filled after
@@ -394,8 +405,8 @@ actions do read-only screen captures for polling and leave the cursor alone.
    - Else if `c - net(norm(H-1)) ≤ max(1% * c, 2 gp)`: allow one ask-join at
      `S = norm(H)` for at most the current awake session; if unfilled by session end,
      flatten at bid (do not carry a losing position overnight).
-   - Else: **instant-sell at bid (`L`)** (cross spread), record realized loss, free
-     the slot immediately. Never hold a falling item hoping, never average down.
+   - Else: attempt exit at `L` per §3. Keep the slot occupied until collection
+     is verified. Record realized loss from actual fills. Never average down.
 3. **Never average down.** One open position per item/family; no buy while held; no
    add-on buys at lower prices; after any stop-out/dump-loss, blacklist that item
    for the rest of the session (and 4h cooldown) before re-entry.
@@ -404,14 +415,16 @@ actions do read-only screen captures for polling and leave the cursor alone.
    realized losing cycles; OR 3 technical/vision failures in a row; OR any single
    position realizes a loss >3% of its basis (owner review before resuming). After a
    stop-loss dump, wait one 30-min burst (cooldown) before re-opening risk. F9 panic
-   stops all input immediately (existing behavior).
+   is checked at most 100 ms apart during fill polling sleeps; capture and other
+   UI actions have separate latency.
 5. **Stale-guide / stale-print guards.** Hard filters in §2.1 apply at placement; for
    resting offers, fresh quotes moving adversely ≥2% or a fresh guide/1h-mean
    deviation >20% invalidates the thesis → abort/reprice once, then flatten per rule
    2 if needed. Never act on `high`/`low` whose timestamp is beyond 24h or with one
    stale side.
-6. **Limit/ledger guards.** Never exceed remaining limit `R`; count full confirmed
-   qty; treat connected variants as one family; verify `ledger.bought_in_window()`
+6. **Limit/ledger guards.** Never exceed remaining limit `R`; reserve outstanding
+   quantities separately, count executions once and treat connected variants as
+   one family. Verify reservations and `ledger.bought_in_window()`
    before each buy; record every Confirm and every fill/collection outcome.
 7. **Operational guards.** Only slots 0–2; verify empty slot from screen before
    setup; verify setup-screen total = `qty * price`; abort on `State != GE_OPEN`;
@@ -468,7 +481,7 @@ min_cycle_profit_awake = 2_000; min_cycle_profit_sleep = 10_000
 babysit_budget_s = 600; stall_reprice_s = 600
 progress_poll_s = 20; price_poll_min_s = 180; price_poll_max_s = 300
 max_reprice_per_offer = 1
-daily_stop_loss_frac = 0.02; daily_stop_loss_gp = 150_000
+session_stop_loss_frac = 0.02; session_stop_loss_gp = 150_000
 single_loss_review_frac = 0.03; max_consecutive_losses = 3
 test_stage_caps = [1, 10, 50, None]
 ```

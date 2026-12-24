@@ -40,19 +40,20 @@ def rank(mapping: dict[int, ItemMapping], latest: dict[int, Latest],
         # instant-sell) and can be days apart; a stale side is not a spread.
         if lat.high_time is None or lat.low_time is None:
             continue
-        if now - lat.high_time > max_age or now - lat.low_time > max_age:
+        if not all(0 <= now - ts <= max_age for ts in (lat.high_time, lat.low_time)):
             continue
-        hourly_vol = 0
         oh = one_hour.get(item_id) if one_hour else None
-        if oh:
-            hourly_vol = oh.high_volume + oh.low_volume
-        else:
-            fm = five_min.get(item_id)
-            if fm:
-                hourly_vol = (fm.high_volume + fm.low_volume) * 12  # 5m buckets -> hourly
+        bucket = oh or five_min.get(item_id)
+        # Allow one completed bucket plus one interval for publication.
+        # Never mask a stale hourly record with a short-lived 5m spike.
+        interval = 3600 if oh else 300
+        if (bucket is None or bucket.timestamp is None
+                or not 0 <= now - bucket.timestamp <= 2 * interval):
+            continue
+        hourly_vol = (bucket.high_volume + bucket.low_volume) * (1 if oh else 12)
         # GE takes a 2% tax on the seller, floored per item, capped 5M/item
         # (so <50gp sales are untaxed). Margin must be net of tax.
-        tax = min(int(lat.high * 0.02), 5_000_000)
+        tax = min(lat.high // 50, 5_000_000)
         margin = (lat.high - tax) - lat.low
         margin_pct = (margin / lat.low) * 100 if lat.low else 0.0
         if margin < cfg.min_margin_gp or margin_pct < cfg.min_margin_pct:

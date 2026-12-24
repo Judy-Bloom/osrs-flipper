@@ -189,6 +189,12 @@ class GEClient:
         """Exact-item match within the chatbox search-results area."""
         return self.find_icon(frame, icon_file, SEARCH_RESULTS_REGION)
 
+    @staticmethod
+    def _check_usable_slot(slot_index: int) -> None:
+        """F2P accounts can only create offers in slots 0-2 (verified)."""
+        if slot_index not in (0, 1, 2):
+            raise ValueError(f"slot {slot_index} unusable on F2P (only 0-2)")
+
     # -- frame-coordinate clicking ------------------------------------------
     def click_frame(self, x: int, y: int) -> None:
         """Click a point measured in capture-frame coords."""
@@ -248,16 +254,28 @@ class GEClient:
                 out.append(i)
         return out
 
+    @staticmethod
+    def _slot_bar(frame: np.ndarray, slot_index: int) -> np.ndarray:
+        col, row = slot_index % 4, slot_index // 4
+        x0, y0 = 83 + 205 * col, 333 + 207 * row
+        return frame[y0:y0 + 16, x0:x0 + 177, :3]
+
     def slot_progress(self, frame: np.ndarray, slot_index: int) -> float:
         """0..1 fill fraction of a slot's progress bar. Partial fills render
         orange, full fills green, empty is near-black - so count bright
         bar pixels. Interior measured: x=83+205*col w=177, y=333+207*row h=16."""
-        col, row = slot_index % 4, slot_index // 4
-        x0, y0 = 83 + 205 * col, 333 + 207 * row
-        crop = frame[y0:y0 + 16, x0:x0 + 177]
+        crop = self._slot_bar(frame, slot_index)
         if crop.size == 0:
             return 0.0
         return float((crop.max(axis=2) > 90).mean())
+
+    def slot_complete(self, frame: np.ndarray, slot_index: int) -> bool:
+        """On GE_OPEN require the entire measured bar to be green, never orange."""
+        bar = self._slot_bar(frame, slot_index)
+        if bar.shape != (16, 177, 3):
+            return False
+        b, g, r = cv2.split(bar)
+        return bool(((g > 90) & (r < 50) & (b < 50)).all())
 
     def view_offer(self, slot_index: int) -> State:
         """GE slots -> click slot panel -> offer-status view."""
@@ -334,7 +352,7 @@ class GEClient:
                 INV_ORIGIN[1] + row * INV_ROW_PITCH)
 
     def _set_qty_price(self, quantity: int | None, price: int,
-                       qty_wait: State | None = State.GE_ENTRY) -> None:
+                       qty_wait: State | None = State.GE_ENTRY) -> bool:
         """Quantity then price via the '...' buttons. Quantity opens chatbox
         entry for both buy ("...wish to buy?") and sell ("...wish to sell?")
         - both templated -> GE_ENTRY; always wait for it before typing.
@@ -347,12 +365,15 @@ class GEClient:
         for label, (fx, fy), value, wait in steps:
             self.click_frame(fx, fy)
             if wait is not None:
-                self.wait_for_state(wait)
+                if self.wait_for_state(wait) is not wait:
+                    print(f"  !! missing {label} prompt; stopping before input")
+                    return False
             elif not self.input.dry_run:
                 time.sleep(0.8)
             print(f"  type {label}={value} + Enter")
             self.input.type_text(f"{value}\n")
             time.sleep(0.5 if not self.input.dry_run else 0.0)
+        return True
 
     # -- buy-offer flow -------------------------------------------------------
     def setup_buy_offer(self, item_name: str, quantity: int, price: int,
@@ -364,26 +385,39 @@ class GEClient:
         enter qty/price -> (optionally) Confirm. Stops before Confirm
         unless confirm=True. All clicks are dry-run when cfg.dry_run."""
         assert self.capture
+        self._check_usable_slot(slot_index)
+        if quantity <= 0 or price <= 0:
+            raise ValueError("quantity and price must be positive")
         print(f"buy_offer item={item_name!r} qty={quantity} price={price} "
               f"slot={slot_index} result={result_index} confirm={confirm} "
               f"dry_run={self.input.dry_run}")
-        state = self.detect(self.capture.grab())[0]
+        frame = self.capture.grab()
+        state = self.detect(frame)[0]
         if state is not State.GE_OPEN:
             print(f"  !! expected GE_OPEN, got {state.value} - aborting")
             return state
+        if slot_index not in self.find_empty_slots(frame):
+            print("  !! buy slot not verified empty")
+            return State.UNKNOWN
         # 1) empty slot -> buy icon
         bx, by = SLOT_BUY_ICONS[slot_index]
         self.click_frame(bx, by)
         state = self.wait_for_state(State.GE_SETUP)
+        if state is not State.GE_SETUP:
+            return State.UNKNOWN
         # 2) open item search
         self.click_frame(*SEARCH_ICON)
         state = self.wait_for_state(State.GE_SEARCH)
+        if state is not State.GE_SEARCH:
+            return State.UNKNOWN
         # 3) type the item name (search prompt in chatbox)
         print(f"  type {item_name!r}")
         self.input.type_text(item_name)
         time.sleep(1.0 if not self.input.dry_run else 0.0)
         # 4) pick the result: exact-item icon match if we have the sprite,
-        #    else the caller-supplied cell index (fallback, name-blind).
+        #    else the caller-supplied cell index (name-blind fallback).
+        #    FAIL-CLOSED for live confirm: a name-blind pick can confirm the
+        #    wrong item at this item's price, so confirm requires a match.
         clicked = False
         if icon_file:
             m = self.find_search_result(self.capture.grab(), icon_file)
@@ -391,20 +425,40 @@ class GEClient:
                 print(f"  icon match {icon_file} score={m.score:.2f} at ({m.center[0]},{m.center[1]})")
                 self.click_frame(*m.center)
                 clicked = True
+            elif confirm:
+                print(f"  !! icon {icon_file} not found in results - aborting (fail-closed for confirm)")
+                return State.UNKNOWN
             else:
                 print(f"  !! icon {icon_file} not found in results; falling back to index {result_index}")
+        elif confirm:
+            print("  !! confirm requested without icon verification - aborting (fail-closed)")
+            return State.UNKNOWN
         if not clicked:
             cx, cy = self.search_result_cell(result_index)
             self.click_frame(cx, cy)
         state = self.wait_for_state(State.GE_SETUP_READY)
+        if state is not State.GE_SETUP_READY:
+            return State.UNKNOWN
         # 5) quantity, then price
-        self._set_qty_price(quantity, price)
+        if not self._set_qty_price(quantity, price):
+            return State.UNKNOWN
         state = self.detect(self.capture.grab())[0] if not self.input.dry_run else state
         # 6) confirm only on explicit request
         if confirm:
+            if state is not State.GE_SETUP_READY:
+                return State.UNKNOWN
+            total = quantity * price
+            cash_limit = self.cfg.inventory_cash_gp - self.cfg.cash_buffer_gp
+            if total > cash_limit:
+                print(f"  !! order total {total:,}gp exceeds safe inventory-cash "
+                      f"limit {cash_limit:,}gp (bank must not be pulled) - aborting")
+                self.back()
+                return State.UNKNOWN
             self.click_frame(*CONFIRM_BTN)
             state = self.wait_for_state(State.GE_OPEN)
             if state is State.GE_OPEN and not self.input.dry_run:
+                # log only; record_buy happens at FILL time in flip_cycle
+                # (buy-limit windows anchor at first purchase, not confirm)
                 self._record_confirmed(item_id, "buy", quantity, price)
         else:
             print("  stopping before Confirm (confirm=False)")
@@ -412,15 +466,25 @@ class GEClient:
 
     def _record_confirmed(self, item_id: int | None, side: str,
                           quantity: int, price: int) -> None:
-        """Ledger rows after a confirmed offer. Buy-limit tracking needs
-        item_id; without it only the offer log (name-keyed) is skipped."""
+        """Offer-log row after a confirmed offer. Buy-limit accounting is
+        deliberately NOT recorded here: windows anchor at first purchase,
+        so record_buy happens when the fill is detected (flip_cycle)."""
         from .ledger import Ledger
         ledger = Ledger(self.cfg.db_path)
         try:
-            if side == "buy" and item_id is not None:
-                ledger.record_buy(item_id, quantity, price)
             ledger.log_offer(item_id, side, price, "confirmed")
-            print(f"  ledger: recorded {side} qty={quantity} price={price} id={item_id}")
+            print(f"  ledger: logged {side} qty={quantity} price={price} id={item_id}")
+        finally:
+            ledger.close()
+
+    def _record_buy_fill(self, item_id: int | None, quantity: int, price: int) -> None:
+        if item_id is None:
+            return
+        from .ledger import Ledger
+        ledger = Ledger(self.cfg.db_path)
+        try:
+            ledger.record_buy(item_id, quantity, price)
+            print(f"  ledger: recorded buy fill qty={quantity} price={price} id={item_id}")
         finally:
             ledger.close()
 
@@ -438,17 +502,28 @@ class GEClient:
         by the game with setup unchanged. Stops before Confirm unless
         confirm=True. NOTE: in direct mode the game picks the slot."""
         assert self.capture
+        self._check_usable_slot(slot_index)
+        if quantity <= 0 or price <= 0 or not 0 <= inventory_index < 28:
+            raise ValueError("invalid sell quantity, price or inventory index")
         print(f"sell_offer inv={inventory_index} qty={quantity} price={price} "
               f"slot={slot_index} direct={direct} confirm={confirm} dry_run={self.input.dry_run}")
-        state = self.detect(self.capture.grab())[0]
+        frame = self.capture.grab()
+        state = self.detect(frame)[0]
         if state is not State.GE_OPEN:
             print(f"  !! expected GE_OPEN, got {state.value} - aborting")
             return state
+        empty = set(self.find_empty_slots(frame)) & {0, 1, 2}
+        if not empty or (not direct and slot_index not in empty):
+            return State.UNKNOWN
         if not direct:
             self.click_frame(*SLOT_SELL_ICONS[slot_index])
             state = self.wait_for_state(State.GE_SETUP)
+            if state is not State.GE_SETUP:
+                return State.UNKNOWN
         self.click_frame(*self.inventory_cell(inventory_index))
         state = self.wait_for_state(State.GE_SETUP_READY)
+        if state is not State.GE_SETUP_READY:
+            return State.UNKNOWN
         # qty prompt ("How many do you wish to sell?") must be open before
         # typing - typing blind here produced qty=1 in an early live test.
         # sell_all uses the setup's All button (full stack) instead of typing.
@@ -456,11 +531,12 @@ class GEClient:
             print("  clicking All (full-stack quantity)")
             self.click_frame(*SELL_ALL_QTY_BTN)
             time.sleep(0.5 if not self.input.dry_run else 0.0)
-            self._set_qty_price(None, price, qty_wait=State.GE_ENTRY)
-        else:
-            self._set_qty_price(quantity, price, qty_wait=State.GE_ENTRY)
+        if not self._set_qty_price(None if sell_all else quantity, price):
+            return State.UNKNOWN
         state = self.detect(self.capture.grab())[0] if not self.input.dry_run else state
         if confirm:
+            if state is not State.GE_SETUP_READY:
+                return State.UNKNOWN
             self.click_frame(*CONFIRM_BTN)
             state = self.wait_for_state(State.GE_OPEN)
             if state is State.GE_OPEN and not self.input.dry_run:
@@ -512,23 +588,26 @@ class GEClient:
 
     def wait_slot_filled(self, slot_index: int, timeout_s: float = 600.0,
                          poll_s: float = 20.0) -> bool:
-        """Poll slot_progress until the bar is (nearly) full."""
+        """Poll for a green completion bar; check F9 between captures."""
         assert self.capture
+        self._check_usable_slot(slot_index)
         if self.input.dry_run:
             print(f"  [dry-run] would wait for slot {slot_index} to fill")
             return False
-        deadline = time.time() + timeout_s
-        while time.time() < deadline:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
             self.input.assert_not_panicked()
             frame = self.capture.grab()
-            if self.detect(frame)[0] is not State.GE_OPEN:
-                time.sleep(2.0)
-                continue
-            p = self.slot_progress(frame, slot_index)
-            print(f"  slot {slot_index} progress={p:.2f}")
-            if p >= 0.99:
-                return True
-            time.sleep(poll_s)
+            delay = 2.0
+            if self.detect(frame)[0] is State.GE_OPEN:
+                print(f"  slot {slot_index} progress={self.slot_progress(frame, slot_index):.2f}")
+                if self.slot_complete(frame, slot_index):
+                    return True
+                delay = poll_s
+            wake = min(deadline, time.monotonic() + delay)
+            while (remaining := wake - time.monotonic()) > 0:
+                self.input.assert_not_panicked()
+                time.sleep(min(0.1, remaining))
         print(f"  !! slot {slot_index} did not fill within {timeout_s:.0f}s")
         return False
 
@@ -540,19 +619,21 @@ class GEClient:
                    fill_timeout_s: float = 1800.0) -> dict:
         """One supervised flip: buy -> wait fill -> collect to inventory ->
         locate item -> sell -> wait fill -> collect coins. Aborts (with a
-        summary dict) at the first failed step; never touches the bank."""
+        summary dict) at the first failed step. Verify inventory cash manually."""
         assert self.capture
+        if slot_index is not None:
+            self._check_usable_slot(slot_index)
         result: dict = {"item": item_name, "qty": quantity,
                         "buy_price": buy_price, "sell_price": sell_price}
         frame = self.capture.grab()
         if self.detect(frame)[0] is not State.GE_OPEN:
             result["error"] = "not on GE slot list"
             return result
+        empty = [s for s in self.find_empty_slots(frame) if s in (0, 1, 2)]
+        if not empty or (slot_index is not None and slot_index not in empty):
+            result["error"] = "no usable empty slot for buy (F2P idx 0-2)"
+            return result
         if slot_index is None:
-            empty = [s for s in self.find_empty_slots(frame) if s in (0, 1, 2)]
-            if not empty:
-                result["error"] = "no usable empty slot (F2P idx 0-2)"
-                return result
             slot_index = empty[0]
         result["slot"] = slot_index
         print(f"flip {item_name} x{quantity} buy@{buy_price} sell@{sell_price} slot={slot_index}")
@@ -568,12 +649,18 @@ class GEClient:
         if not self.wait_slot_filled(slot_index, timeout_s=fill_timeout_s):
             result["error"] = "buy did not fill in time"
             return result
+        self._record_buy_fill(item_id, quantity, buy_price)
         before = self.occupied_inventory_cells(self.capture.grab())
         state = self.collect_offer(slot_index)
         if state is not State.GE_OPEN:
             result["error"] = f"collect failed (state={state.value})"
             return result
-        after = self.occupied_inventory_cells(self.capture.grab())
+        frame = self.capture.grab()
+        empty_before = set(self.find_empty_slots(frame)) & {0, 1, 2}
+        if self.detect(frame)[0] is not State.GE_OPEN or slot_index not in empty_before:
+            result["error"] = "buy slot not verified empty after collection"
+            return result
+        after = self.occupied_inventory_cells(frame)
         new_cells = after - before
         if len(new_cells) != 1:
             result["error"] = f"inventory locate ambiguous (new={sorted(new_cells)})"
@@ -581,7 +668,6 @@ class GEClient:
             return result
         inv_index = new_cells.pop()
         result["inv_index"] = inv_index
-        empty_before = set(self.find_empty_slots(self.capture.grab()))
         state = self.setup_sell_offer(inv_index, quantity, sell_price,
                                       slot_index=slot_index, confirm=True,
                                       item_id=item_id, direct=True)
@@ -590,9 +676,14 @@ class GEClient:
             return result
         # direct sell lets the game pick the slot: infer it from which
         # empty slot disappeared
-        empty_after = set(self.find_empty_slots(self.capture.grab()))
+        frame = self.capture.grab()
+        empty_after = set(self.find_empty_slots(frame)) & {0, 1, 2}
         sold_slots = empty_before - empty_after
-        sell_slot = sold_slots.pop() if len(sold_slots) == 1 else slot_index
+        if (self.detect(frame)[0] is not State.GE_OPEN or len(sold_slots) != 1
+                or empty_after - empty_before):
+            result["error"] = "sell slot ambiguous; reconcile open offers manually"
+            return result
+        sell_slot = sold_slots.pop()
         result["sell_slot"] = sell_slot
         if not self.wait_slot_filled(sell_slot, timeout_s=fill_timeout_s):
             result["error"] = "sell did not fill in time (offer left open)"
@@ -601,7 +692,12 @@ class GEClient:
         if state is State.GE_OFFER:
             state = self.back()
         result["final_state"] = state.value
-        tax = min(int(sell_price * 0.02), 5_000_000)
+        frame = self.capture.grab()
+        if (state is not State.GE_OPEN or self.detect(frame)[0] is not State.GE_OPEN
+                or sell_slot not in self.find_empty_slots(frame)):
+            result["error"] = "sell slot not verified empty after collection"
+            return result
+        tax = min(sell_price // 50, 5_000_000)
         result["expected_net"] = quantity * (sell_price - tax - buy_price)
         return result
 

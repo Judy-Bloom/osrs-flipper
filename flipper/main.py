@@ -78,6 +78,8 @@ def cmd_buy(cfg: Config, args) -> None:
     if args.item_id is not None:
         from .prices import PricesClient
         m = PricesClient(cfg.prices_base, cfg.user_agent).mapping().get(args.item_id)
+        if m is None or m.members:
+            raise SystemExit("buy requires a known F2P item")
         icon_file = m.icon if m else None
         if icon_file:
             print(f"item_id {args.item_id} = {m.name}, icon={icon_file}")
@@ -116,6 +118,8 @@ def cmd_flip(cfg: Config, args) -> None:
     m = PricesClient(cfg.prices_base, cfg.user_agent).mapping().get(args.item_id)
     if m is None:
         raise SystemExit(f"item id {args.item_id} not in mapping")
+    if m.members:
+        raise SystemExit("flip requires an F2P item")
     print(f"flip target: {m.name} (id={m.id}, icon={m.icon}, limit={m.limit})")
     total = args.qty * args.buy_price
     if total > cfg.capital_gp:
@@ -159,15 +163,15 @@ def main() -> None:
     p.add_argument("--item", required=True, help="search text, e.g. bones")
     p.add_argument("--qty", type=int, required=True)
     p.add_argument("--price", type=int, required=True, help="price per item")
-    p.add_argument("--slot", type=int, default=0, help="empty GE slot 0-7")
+    p.add_argument("--slot", type=int, choices=range(3), default=0, help="empty F2P slot")
     p.add_argument("--result", type=int, default=0, help="search result cell 0-5")
     p.add_argument("--confirm", action="store_true", help="actually click Confirm (default: stop before it)")
-    p.add_argument("--item-id", type=int, default=None, help="wiki item id, for ledger buy-limit tracking")
+    p.add_argument("--item-id", type=int, default=None, help="wiki item id for icon verification and offer log")
     p = sub.add_parser("sell")
     p.add_argument("--inv", type=int, required=True, help="inventory slot index (0=top-left, row-major)")
     p.add_argument("--qty", type=int, required=True)
     p.add_argument("--price", type=int, required=True, help="price per item")
-    p.add_argument("--slot", type=int, default=0, help="empty GE slot 0-7")
+    p.add_argument("--slot", type=int, choices=range(3), default=0, help="direct sell lets GE choose the slot")
     p.add_argument("--confirm", action="store_true", help="actually click Confirm (default: stop before it)")
     p.add_argument("--item-id", type=int, default=None, help="wiki item id, for ledger offer log")
     p.add_argument("--all", action="store_true", help="click the All button for full-stack qty instead of typing --qty")
@@ -176,7 +180,7 @@ def main() -> None:
     p.add_argument("--qty", type=int, required=True)
     p.add_argument("--buy-price", type=int, required=True)
     p.add_argument("--sell-price", type=int, required=True)
-    p.add_argument("--slot", type=int, default=None, help="GE slot 0-2 (default: first empty usable)")
+    p.add_argument("--slot", type=int, choices=range(3), default=None, help="GE slot 0-2 (default: first empty usable)")
     p.add_argument("--fill-timeout", type=float, default=1800.0, help="seconds to wait for each fill")
     args = ap.parse_args()
 
