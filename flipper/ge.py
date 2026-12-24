@@ -85,6 +85,10 @@ PIN_DIGIT_HI = np.array([90, 200, 255], dtype=np.uint8)
 # (frame_after_clerk.png / frame_clerk_menu.png, 2026-12-24).
 BOOTH_POINTS = [(575, 335), (440, 340)]
 CLERK_POINT = (570, 315)          # clerk NPC (top-down angle)
+# Clerk spots at the south counter from the west GE spawn (where a relogin
+# drops the character): hover-verified "Talk-to Grand Exchange Clerk"
+# 2026-12-24. Spawn/camera-dependent, like BOOTH_POINTS above.
+CLERK_POINTS = [(250, 345), (205, 358)]
 DIALOGUE_CONTINUE_BTN = (530, 834)  # "Click here to continue" link
 CLERK_TRADE_LINE = (475, 748)     # "I'd like to set up trade offers please."
 BACK_BTN = (105, 552)
@@ -138,7 +142,9 @@ class GEClient:
             return State.LOGIN_PLAY, matches
         if "login_splash" in matches:
             return State.LOGIN_SPLASH, matches
-        if "ge_pin" in matches:
+        if "ge_pin" in matches or "ge_pin_bank" in matches:
+            # GE booth pad (title "Grand Exchange") and bank pad (title
+            # "Bank of Gielinor") - identical keypad, same PIN entry.
             return State.GE_PIN, matches
         if "ge_search_prompt" in matches:
             return State.GE_SEARCH, matches
@@ -405,6 +411,13 @@ class GEClient:
             return State.UNKNOWN
         if not self._set_qty_price(None, new_price):
             return State.UNKNOWN
+        if not self.input.dry_run:
+            ok, detail = self.verify_setup_entry(self.capture.grab(), None, new_price)
+            print(f"  verify: {detail}")
+            if not ok:
+                print("  !! setup entry failed verification - backing out, NOT confirming")
+                self.back()
+                return State.UNKNOWN
         self.click_frame(*CONFIRM_BTN)
         return self.wait_for_state(State.GE_OPEN, timeout_s=12.0)
 
@@ -488,10 +501,52 @@ class GEClient:
         return out
 
     def enter_pin(self, pin: str) -> bool:
-        """Enter the GE booth PIN on the scrambling keypad. `pin` is passed
-        by the caller (never stored in config/repo). Fail-closed: if the
-        needed digit's tile can't be classified confidently, stop without
-        clicking rather than guess (a wrong digit poisons the entry)."""
+        """Enter the GE booth PIN. `pin` is passed by the caller (never
+        stored in config/repo). Keyboard first (in-game setting ON for
+        this account): typed digits either clear the pad or - if the
+        setting were off - do nothing at all, in which case we fall back
+        to glyph-matched tile clicks. Fail-closed throughout."""
+        if not pin or not pin.isdigit():
+            print("  !! enter_pin called without a numeric PIN")
+            return False
+        if self.cfg.pin_via_keyboard and not self.input.dry_run:
+            if self._enter_pin_keyboard(pin):
+                return True
+            frame = self.capture.grab()
+            if self.detect(frame)[0] is not State.GE_PIN:
+                print("  !! PIN pad vanished during keyboard entry")
+                return False
+            print("  keyboard PIN left the pad up; falling back to glyph clicks")
+        return self._enter_pin_glyphs(pin)
+
+    def _enter_pin_keyboard(self, pin: str) -> bool:
+        """Type the PIN digit-by-digit (main number row). Between digits
+        the pad staying up is expected; only GE_OPEN ends the entry."""
+        assert self.capture
+        for pos, ch in enumerate(pin):
+            if self.detect(self.capture.grab())[0] is not State.GE_PIN:
+                print(f"  !! PIN pad gone before keyboard digit {pos + 1}")
+                return False
+            self.input.assert_not_panicked()
+            self.input.type_text(ch)
+            print(f"  PIN keyboard digit {pos + 1}/{len(pin)} typed")
+            time.sleep(0.6)
+        deadline = time.time() + 8.0
+        while time.time() < deadline:
+            state = self.detect(self.capture.grab())[0]
+            if state is State.GE_OPEN:
+                return True
+            if state is not State.GE_PIN and state is not State.UNKNOWN:
+                # pad closed onto another screen (GE list, bank, PIN
+                # settings): the PIN was accepted. UNKNOWN is skipped -
+                # screens transition through it.
+                return True
+            time.sleep(0.5)
+        return False
+
+    def _enter_pin_glyphs(self, pin: str) -> bool:
+        """Glyph-click fallback: fail-closed if the needed digit's tile
+        can't be classified confidently (a wrong click poisons entry)."""
         assert self.capture
         glyphs = self._pin_glyphs()
         if not glyphs:
@@ -528,6 +583,149 @@ class GEClient:
         print("  !! PIN entry did not reach GE_OPEN (wrong PIN?)")
         return False
 
+    def scan_hover_point(self, template: str = "hover_clerk",
+                         x_range: tuple[int, int] = (80, 760),
+                         y_range: tuple[int, int] = (90, 420),
+                         step: int = 22, threshold: float = 0.70) -> tuple[int, int] | None:
+        """Hover-scan the world view for an NPC/object whose hover text
+        matches `template` (templates/hover_clerk.png = the yellow
+        'Grand Exchange Clerk' words from the top-left hover line).
+        Position-independent alternative to fixed click points, which
+        only work from the exact tile/camera they were measured at.
+        Returns the first matching point, or None."""
+        assert self.capture
+        tpl = self.vision.templates.get(template)
+        if tpl is None or self.input.dry_run:
+            return None
+        band_box = (40, 120, 10, 650)  # y0,y1,x0,x1 hover-text band
+        for y in range(y_range[0], y_range[1] + 1, step):
+            for x in range(x_range[0], x_range[1] + 1, step):
+                self.input.assert_not_panicked()
+                self.input.move_to(self.origin[0] + x, self.origin[1] + y)
+                time.sleep(0.22)
+                frame = self.capture.grab()
+                band = frame[band_box[0]:band_box[1], band_box[2]:band_box[3]]
+                if band.shape[0] < tpl.shape[0] or band.shape[1] < tpl.shape[1]:
+                    continue
+                res = cv2.matchTemplate(band, tpl, cv2.TM_CCOEFF_NORMED)
+                _, maxv, _, loc = cv2.minMaxLoc(res)
+                if maxv >= threshold:
+                    print(f"  hover-scan: '{template}' at ({x},{y}) score={maxv:.2f}")
+                    return (x, y)
+        print(f"  hover-scan: no '{template}' found in grid")
+        return None
+
+    def _poll_dialogue(self, template: str, timeout_s: float) -> bool:
+        """Poll for a dialogue template (continue link / trade-offers
+        line), clicking it when it appears. Also returns True early if
+        the GE or PIN pad appears instead (caller re-checks state).
+        Walking to the clerk can take >10s, so fixed sleeps missed
+        the dialogue entirely - poll instead."""
+        assert self.capture
+        deadline = time.time() + timeout_s
+        while time.time() < deadline:
+            self.input.assert_not_panicked()
+            frame = self.capture.grab()
+            state = self.detect(frame)[0]
+            if state in (State.GE_OPEN, State.GE_PIN):
+                return True
+            m = self.vision.find(frame, template)
+            if m is not None:
+                print(f"  dialogue '{template}' score={m.score:.2f} at {m.center}")
+                self.click_frame(*m.center)
+                return True
+            time.sleep(0.5)
+        return False
+
+    def _try_clerk_at(self, pt: tuple[int, int], pin: str | None) -> bool:
+        """Click a clerk point and walk the dialogue by polling for its
+        templates (continue -> 'set up trade offers'), handling a PIN
+        pad if one appears."""
+        assert self.capture
+        self.click_frame(*pt)
+        if not self._poll_dialogue("dialogue_continue", 14.0):
+            return False
+        state = self.detect(self.capture.grab())[0]
+        if state is State.GE_OPEN:
+            return True
+        if state is State.GE_PIN:
+            return self.enter_pin(pin) if pin else False
+        if not self._poll_dialogue("clerk_trade_line", 10.0):
+            return False
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            state = self.detect(self.capture.grab())[0]
+            if state is State.GE_OPEN:
+                return True
+            if state is State.GE_PIN:
+                return self.enter_pin(pin) if pin else False
+            time.sleep(0.5)
+        return False
+
+    @staticmethod
+    def find_paving_point(frame: np.ndarray) -> tuple[int, int] | None:
+        """Centroid of the largest neutral-grey paving region in the
+        world view (GE floor tiles). Clicking it walks the character
+        toward/into the GE interior from outside - the fallback when
+        no clerk is on screen for the hover-scan. Offline-tested on
+        inside/outside frames 2026-12-24."""
+        roi = frame[50:640, 0:920].astype(int)
+        mx, mn, mean = roi.max(axis=2), roi.min(axis=2), roi.mean(axis=2)
+        mask = ((mx - mn < 14) & (mean > 38) & (mean < 100)).astype(np.uint8)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((9, 9), np.uint8))
+        n, _lab, stats, cents = cv2.connectedComponentsWithStats(mask, connectivity=8)
+        if n <= 1:
+            return None
+        i = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+        cx, cy = cents[i]
+        return (int(cx), int(cy + 50))
+
+    @staticmethod
+    def find_pillar(frame: np.ndarray) -> tuple[tuple[int, int], int] | None:
+        """Locate the GE central pillar by its black top ellipse in one
+        frame (no cursor movement): large near-black component whose
+        downward strip is the dark pillar body. Returns
+        ((cx, cy), ellipse_width); width scales all relative offsets.
+        Offline-validated 2026-12-24 on brought-back / settings-closed /
+        hover-counter frames (ellipse centres exact) and correctly
+        absent on outside frames. Zoomed-out views can miss (ellipse
+        merges with body shadow) - callers fall back gracefully."""
+        roi = frame[40:640, 0:920].astype(int)
+        mean = roi.mean(axis=2)
+        mask = (mean < 35).astype(np.uint8)
+        n, _lab, stats, cents = cv2.connectedComponentsWithStats(mask, connectivity=8)
+        best = None
+        for i in range(1, n):
+            x, y, w, h, area = stats[i]
+            if area < 1200 or area > 9000 or w < 45 or w > 175:
+                continue
+            if not (1.15 < w / max(1, h) < 2.4):
+                continue
+            cx, cy = float(cents[i][0]), float(cents[i][1] + 40)
+            x0, x1 = int(cx - 12), int(cx + 12)
+            y0, y1 = int(cy + h // 2), int(cy + h // 2 + 120)
+            if y1 >= 640 or x0 < 0 or x1 >= 920:
+                continue
+            strip = frame[y0:y1, x0:x1].astype(int)
+            s_mean = float(strip.mean())
+            s_sat = float((strip.max(axis=2) - strip.min(axis=2)).mean())
+            if 55 <= s_mean <= 110 and s_sat < 25:
+                if best is None or area > best[2]:
+                    best = ((int(cx), int(cy)), int(w), int(area))
+        return (best[0], best[1]) if best else None
+
+    def clerk_points_from_pillar(self, frame: np.ndarray) -> list[tuple[int, int]]:
+        """Clerk click points at fixed offsets around the pillar ellipse
+        centre (offsets measured at ellipse width 98 from
+        frame_user_brought_back.png; scaled by detected width)."""
+        found = self.find_pillar(frame)
+        if found is None:
+            return []
+        (cx, cy), w = found
+        s = w / 98.0
+        offsets = [(-60, 177), (-2, 182), (-112, 105), (80, 125)]
+        return [(int(cx + dx * s), int(cy + dy * s)) for dx, dy in offsets]
+
     def open_ge(self, pin: str | None = None) -> bool:
         """Open the GE interface from the world, scripted end-to-end:
         already-open -> done; PIN pad -> enter_pin; else click verified
@@ -543,6 +741,36 @@ class GEClient:
         if self.input.dry_run:
             print("  [dry-run] would click booth/clerk to open GE")
             return False
+        # 1) pillar-relative clerk clicks (one frame, no cursor sweep)
+        for attempt in range(3):
+            pts = self.clerk_points_from_pillar(self.capture.grab())
+            if pts:
+                print(f"  pillar located; clerk points {pts}")
+                for pt in pts:
+                    if self._try_clerk_at(pt, pin):
+                        return True
+            if attempt < 2:
+                # no pillar/clerk reachable from here: walk toward the
+                # GE paving, then retry the pillar approach
+                p = self.find_paving_point(self.capture.grab())
+                if p is None:
+                    break
+                print(f"  walking to paving at {p}")
+                self.click_frame(*p)
+                time.sleep(7.0)
+                frame = self.capture.grab()
+                state = self.detect(frame)[0]
+                if state is State.GE_OPEN:
+                    return True
+                if state is State.GE_PIN:
+                    return self.enter_pin(pin) if pin else False
+        # 1b) last-resort hover-scan (slow cursor sweep; only if the
+        #     pillar approach above failed entirely)
+        pt = self.scan_hover_point()
+        if pt is not None and self._try_clerk_at(pt, pin):
+            return True
+        # 2) measured booth-counter points (last resort: only valid
+        #    from the tiles/camera they were measured at)
         for pt in BOOTH_POINTS:
             self.click_frame(*pt)
             time.sleep(2.5)
@@ -551,17 +779,11 @@ class GEClient:
                 return True
             if state is State.GE_PIN:
                 return self.enter_pin(pin) if pin else False
-        # clerk dialogue fallback
-        self.click_frame(*CLERK_POINT)
-        time.sleep(2.0)
-        self.click_frame(*DIALOGUE_CONTINUE_BTN)
-        time.sleep(1.5)
-        self.click_frame(*CLERK_TRADE_LINE)
-        time.sleep(2.5)
-        state = self.detect(self.capture.grab())[0]
-        if state is State.GE_PIN:
-            return self.enter_pin(pin) if pin else False
-        return state is State.GE_OPEN
+        # 3) measured clerk spots (spawn/camera-specific)
+        for pt in [*CLERK_POINTS, CLERK_POINT]:
+            if self._try_clerk_at(pt, pin):
+                return True
+        return False
 
     def ensure_ge_open(self, pin: str | None = None) -> bool:
         """Relogin if on a login screen, then open the GE. One call from
@@ -579,6 +801,96 @@ class GEClient:
         col, row = index % 4, index // 4
         return (INV_ORIGIN[0] + col * INV_COL_PITCH,
                 INV_ORIGIN[1] + row * INV_ROW_PITCH)
+
+    # -- setup-screen entry verification -------------------------------------
+    # Typing into the qty/price prompts occasionally drops a digit
+    # (2100 -> 1 confirmed live twice). Before any live Confirm we read
+    # the setup fields back: digit COUNT must match the intended value
+    # (catches drops), and each glyph must not confidently read as a
+    # different digit. Glyph templates (setup_digits/) were harvested
+    # from labeled setup frames; segmentation is exact on all 9 labeled
+    # frames (digits 14px tall vs 9px "coins" letters on the price field).
+    @staticmethod
+    def _field_digit_glyphs(frame: np.ndarray, cx: int, cy: int,
+                            is_price: bool) -> list[np.ndarray]:
+        crop = frame[cy - 16:cy + 16, cx - 105:cx + 105]
+        b, r = crop[:, :, 0].astype(int), crop[:, :, 2].astype(int)
+        mask = ((r > 120) & (r - b > 60)).astype(np.uint8)
+        n, lab, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+        out = []
+        for i in range(1, n):
+            x, y, w, h, area = stats[i]
+            if w < 2 or area < 12 or h < 8 or (is_price and h < 12):
+                continue
+            glyph = (lab[y:y + h, x:x + w] == i).astype(np.uint8) * 255
+            out.append((x, cv2.resize(glyph, (16, 20),
+                                       interpolation=cv2.INTER_NEAREST)))
+        return [g for _, g in sorted(out)]
+
+    def _setup_digit_templates(self) -> dict[int, list[np.ndarray]]:
+        out: dict[int, list[np.ndarray]] = {}
+        d = Path(self.cfg.templates_dir) / "setup_digits"
+        for p in sorted(d.glob("*.png")):
+            try:
+                digit = int(p.stem.split("_")[0])
+            except ValueError:
+                continue
+            img = cv2.imread(str(p), cv2.IMREAD_GRAYSCALE)
+            if img is not None:
+                out.setdefault(digit, []).append(img)
+        return out
+
+    @staticmethod
+    def _glyph_dist(a: np.ndarray, b: np.ndarray) -> float:
+        """Min Hamming distance allowing +-1px shifts (centered text
+        jitters by a pixel between frames)."""
+        best = 1.0
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                bb = np.roll(np.roll(b, dy, axis=0), dx, axis=1)
+                best = min(best, float((a != bb).mean()))
+        return best
+
+    def verify_setup_entry(self, frame: np.ndarray, quantity: int | None,
+                           price: int) -> tuple[bool, str]:
+        """Read the setup screen's qty/price fields and compare with the
+        intended values. Returns (ok, detail). Fail-closed on digit-count
+        mismatch or a glyph confidently reading as another digit;
+        ambiguous glyphs pass on count alone (count is what drops break)."""
+        templates = self._setup_digit_templates()
+        fields = []
+        if quantity is not None:
+            fields.append(("quantity", QTY_FIELD, False, str(quantity)))
+        fields.append(("price", PRICE_FIELD, True, str(price)))
+        notes = []
+        for label, (cx, cy), is_price, expected in fields:
+            glyphs = self._field_digit_glyphs(frame, cx, cy, is_price)
+            if len(glyphs) != len(expected):
+                return False, (f"{label}: read {len(glyphs)} digit(s), "
+                               f"expected {len(expected)} ({expected}) - "
+                               f"possible dropped digit")
+            for i, (g, ch) in enumerate(zip(glyphs, expected)):
+                want = int(ch)
+                d_exp = min((self._glyph_dist(g, t)
+                             for t in templates.get(want, [])), default=9.9)
+                d_other, other = 9.9, None
+                for d, tmpls in templates.items():
+                    if d == want:
+                        continue
+                    for t in tmpls:
+                        dd = self._glyph_dist(g, t)
+                        if dd < d_other:
+                            d_other, other = dd, d
+                if d_exp <= 0.35:
+                    continue
+                if d_other <= 0.20 and d_other < d_exp - 0.08:
+                    return False, (f"{label} digit {i + 1}: expected {want} "
+                                   f"(dist {d_exp:.2f}) but reads confidently "
+                                   f"as {other} (dist {d_other:.2f})")
+                notes.append(f"{label} digit {i + 1} unverified "
+                             f"(want {want}, dist {d_exp:.2f})")
+        detail = "setup entry verified" + (f"; {'; '.join(notes)}" if notes else "")
+        return True, detail
 
     def _set_qty_price(self, quantity: int | None, price: int,
                        qty_wait: State | None = State.GE_ENTRY) -> bool:
@@ -601,8 +913,14 @@ class GEClient:
                 # Price box needs real settle time: a 0.8s pause once dropped
                 # the first digit (1211 -> 211) on a live wine buy.
                 time.sleep(1.8)
-            print(f"  type {label}={value} + Enter")
-            self.input.type_text(f"{value}\n")
+            print(f"  type {label}={value} + Enter (digit-by-digit)")
+            # one digit at a time with a real pause: bursts dropped the
+            # first digit even after the prompt settle (2100 -> 1)
+            for ch in str(value):
+                self.input.type_text(ch)
+                if not self.input.dry_run:
+                    time.sleep(0.18)
+            self.input.type_text("\n")
             time.sleep(0.5 if not self.input.dry_run else 0.0)
         return True
 
@@ -678,6 +996,14 @@ class GEClient:
         if confirm:
             if state is not State.GE_SETUP_READY:
                 return State.UNKNOWN
+            if not self.input.dry_run:
+                ok, detail = self.verify_setup_entry(
+                    self.capture.grab(), quantity, price)
+                print(f"  verify: {detail}")
+                if not ok:
+                    print("  !! setup entry failed verification - backing out, NOT confirming")
+                    self.back()
+                    return State.UNKNOWN
             total = quantity * price
             cash_limit = self.cfg.inventory_cash_gp - self.cfg.cash_buffer_gp
             if total > cash_limit:
@@ -768,6 +1094,14 @@ class GEClient:
         if confirm:
             if state is not State.GE_SETUP_READY:
                 return State.UNKNOWN
+            if not self.input.dry_run:
+                ok, detail = self.verify_setup_entry(
+                    self.capture.grab(), quantity, price)
+                print(f"  verify: {detail}")
+                if not ok:
+                    print("  !! setup entry failed verification - backing out, NOT confirming")
+                    self.back()
+                    return State.UNKNOWN
             self.click_frame(*CONFIRM_BTN)
             state = self.wait_for_state(State.GE_OPEN)
             if state is State.GE_OPEN and not self.input.dry_run:

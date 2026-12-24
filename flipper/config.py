@@ -51,6 +51,13 @@ class Config:
     user_agent: str = "ge-flipper/0.1 (local dev; contact: owner)"
     max_price_age_h: int = 24  # reject /latest prints older than this (either side)
 
+    # GE/bank PIN entry: the in-game "enter PIN by keyboard" setting is ON
+    # for this account (2026-12-24), so enter_pin() types digits first and
+    # only falls back to glyph-matched tile clicks if the pad stays up.
+    # The PIN itself is never stored here - callers pass it to enter_pin().
+    pin_via_keyboard: bool = True
+    idle_logout_min: int = 30  # in-game idle logout timer (was 5-6 min)
+
     # Ledger
     db_path: str = str(FLIP_DIR / "ledger.db")
 

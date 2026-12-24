@@ -123,6 +123,10 @@ class InputController:
         VK = {c: 0x41 + i for i, c in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZ")}
         VK.update({str(d): 0x30 + d for d in range(10)})  # digits (qty/price entry)
         VK.update({" ": 0x20, "\n": 0x0D, "\r": 0x0D, "\t": 0x09})  # space / enter / tab
+        # OEM punctuation (US layout, no shift): apostrophe is in item
+        # names ("Green d'hide chaps") - missing it typed "dhide" and
+        # the GE search found no matches (2026-12-24).
+        VK.update({"'": 0xDE, ",": 0xBC, ".": 0xBE, "-": 0xBD, "/": 0xBF})
         for ch in text:
             self.assert_not_panicked()
             vk = VK.get(ch.upper()) if ch.isalpha() else VK.get(ch)

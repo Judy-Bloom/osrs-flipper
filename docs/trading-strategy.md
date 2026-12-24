@@ -592,6 +592,25 @@ Only 3 F2P slots exist, so a slot is a scarce asset, not a scratch pad:
   the scrambling keypad by digit-glyph templates (36/36 cross-frame
   offline; live-tested `ensure_ge_open` reached GE_OPEN, PIN pad was
   trusted this session so `enter_pin` awaits a live pad test).
+  **Dec 24 later:** keyboard PIN entry enabled in-game (and idle logout
+  raised to 30 min) — `enter_pin()` now types digits first, glyph-click
+  fallback kept; **live-proven** (pad closed, Bank PIN Settings opened).
+  Pre-Confirm verification implemented and live-proven on 3 offers:
+  setup qty/price fields are read back (digit count + glyph classifier,
+  templates/setup_digits) before any Confirm, plus digit-by-digit typing.
+  GE opening is now **pillar-relative** (detect the pillar's black top
+  ellipse in one frame, click clerks at fixed offsets — no cursor
+  sweep; hover-scan demoted to last-resort fallback). Board refilled:
+  med helms 72@11,322 sell (high recovered to 11,323), steel platebody
+  125@833 buy, green d'hide chaps 125@1,945 buy. Apostrophe VK added to
+  typing (d'hide search had failed closed). **Plugin-state reader**
+  (`flipper/plugin_state.py`): RuneLite's own GE plugin config already
+  persists exact trade history + active offers (`geoffer.<slot>`) —
+  readable with no installs, but flushed only infrequently (>25 min lag
+  observed), so it is an audit source, not real-time. A read-only
+  "GE Offer API" plugin exists that publishes the same data plus
+  inventory coins to local JSON on every change; installing it needs a
+  JDK build + developer-mode sideload (no JDK on this machine yet).
 
 ## 10. Sources
 
