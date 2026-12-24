@@ -30,6 +30,9 @@ class State(enum.Enum):
     GE_SETUP_READY = "ge_setup_ready"  # item chosen, Confirm enabled (ge_confirm)
     GE_ENTRY = "ge_entry"            # chatbox number entry ("How many...?")
     GE_OFFER = "ge_offer"            # offer-status view (ge_offer_status)
+    LOGIN_DISCONNECT = "login_disconnect"  # "You were disconnected..." [Ok]
+    LOGIN_PLAY = "login_play"              # "Play Now / <account>"
+    LOGIN_SPLASH = "login_splash"          # welcome splash [CLICK HERE TO PLAY]
 
 
 # Frame coords measured 2026-12-23 on the 1435x949 window (see debug frames).
@@ -58,6 +61,9 @@ PRICE_MORE_BTN = (695, 420)    # price '...' button (assumed same entry pattern)
 CONFIRM_BTN = (477, 552)
 OFFER_ITEM_BOX = (755, 550)    # item box on offer-status screen (collects items to inventory)
 OFFER_COINS_BOX = (825, 550)   # coins box on offer-status screen (collects coins to inventory)
+LOGIN_OK_BTN = (705, 560)      # "You were disconnected" [Ok]
+LOGIN_PLAY_BTN = (690, 520)    # "Play Now / <account>" (saved session, no credentials)
+LOGIN_SPLASH_BTN = (690, 635)  # welcome splash [CLICK HERE TO PLAY]
 BACK_BTN = (105, 552)
 SEARCH_RESULT_X = [190, 475, 750]   # chatbox results grid, 3 cols ...
 SEARCH_RESULT_Y = [732, 812]        # ... 2 rows visible
@@ -103,9 +109,15 @@ class GEClient:
         matches = self.vision.find_all(frame)
         # Priority matters: the setup screen sits behind the search prompt,
         # and 'Set up offer' shares the header area with the slots screen.
+        if "login_disconnect" in matches:
+            return State.LOGIN_DISCONNECT, matches
+        if "login_play" in matches:
+            return State.LOGIN_PLAY, matches
+        if "login_splash" in matches:
+            return State.LOGIN_SPLASH, matches
         if "ge_search_prompt" in matches:
             return State.GE_SEARCH, matches
-        if "ge_qty_prompt" in matches:
+        if "ge_qty_prompt" in matches or "ge_sell_qty_prompt" in matches:
             return State.GE_ENTRY, matches
         if "ge_offer_status" in matches:
             return State.GE_OFFER, matches
@@ -280,6 +292,38 @@ class GEClient:
         self.click_frame(*BACK_BTN)
         return self.wait_for_state(State.GE_OPEN)
 
+    def relogin(self, timeout_s: float = 90.0) -> bool:
+        """Walk the saved-session login flow after an idle disconnect:
+        [Ok] -> [Play Now] -> (Connecting...) -> [CLICK HERE TO PLAY] ->
+        world. No credentials involved (saved account session). Returns
+        True when no login screen has been seen for several polls."""
+        assert self.capture
+        clicks = {State.LOGIN_DISCONNECT: LOGIN_OK_BTN,
+                  State.LOGIN_PLAY: LOGIN_PLAY_BTN,
+                  State.LOGIN_SPLASH: LOGIN_SPLASH_BTN}
+        deadline = time.time() + timeout_s
+        seen_login, stable = False, 0
+        while time.time() < deadline:
+            frame = self.capture.grab()
+            state = self.detect(frame)[0]
+            if state in clicks:
+                seen_login, stable = True, 0
+                print(f"  login screen {state.value}: clicking {clicks[state]}")
+                self.click_frame(*clicks[state])
+                if self.input.dry_run:
+                    return False
+                time.sleep(2.0)
+                continue
+            stable += 1
+            # "Connecting to server..." has no template and sits between
+            # Play and the splash - require a few quiet polls after login.
+            if stable >= (4 if seen_login else 2):
+                print(f"  login flow done (saw_login={seen_login}, state={state.value})")
+                return True
+            time.sleep(2.0)
+        print("  !! relogin timed out")
+        return False
+
     @staticmethod
     def inventory_cell(index: int) -> tuple[int, int]:
         """Frame coords of inventory slot `index` (4 cols, row-major from
@@ -290,9 +334,9 @@ class GEClient:
 
     def _set_qty_price(self, quantity: int, price: int,
                        qty_wait: State | None = State.GE_ENTRY) -> None:
-        """Quantity then price via the '...' buttons. Buy quantity opens
-        chatbox entry (templated -> GE_ENTRY); sell quantity prompt text
-        differs (not yet templated) so callers may pass qty_wait=None.
+        """Quantity then price via the '...' buttons. Quantity opens chatbox
+        entry for both buy ("...wish to buy?") and sell ("...wish to sell?")
+        - both templated -> GE_ENTRY; always wait for it before typing.
         Price opens a floating 'Enter price' box (verified live): its label
         lingers afterwards, so it is not a state template - pause instead."""
         for label, (fx, fy), value, wait in (
@@ -381,24 +425,30 @@ class GEClient:
     # -- sell-offer flow --------------------------------------------------------
     def setup_sell_offer(self, inventory_index: int, quantity: int, price: int,
                          slot_index: int = 0, confirm: bool = False,
-                         item_id: int | None = None) -> State:
-        """Drive: GE slots -> sell icon -> click inventory item -> qty/price
-        -> (optionally) Confirm. Item selection clicks the item in the
-        inventory panel (verified live: triggers the Offer action; if the
-        item is untradeable the game rejects it and setup is unchanged).
-        Stops before Confirm unless confirm=True."""
+                         item_id: int | None = None,
+                         direct: bool = True) -> State:
+        """Drive: (direct) click inventory item on the GE slot list -> sell
+        setup with item pre-selected (qty defaults to full stack), or
+        (direct=False) slot sell icon -> setup -> click inventory item.
+        Then qty/price -> (optionally) Confirm. Verified live 2026-12-23:
+        both paths trigger the Offer action; untradeable items are rejected
+        by the game with setup unchanged. Stops before Confirm unless
+        confirm=True. NOTE: in direct mode the game picks the slot."""
         assert self.capture
         print(f"sell_offer inv={inventory_index} qty={quantity} price={price} "
-              f"slot={slot_index} confirm={confirm} dry_run={self.input.dry_run}")
+              f"slot={slot_index} direct={direct} confirm={confirm} dry_run={self.input.dry_run}")
         state = self.detect(self.capture.grab())[0]
         if state is not State.GE_OPEN:
             print(f"  !! expected GE_OPEN, got {state.value} - aborting")
             return state
-        self.click_frame(*SLOT_SELL_ICONS[slot_index])
-        state = self.wait_for_state(State.GE_SETUP)
+        if not direct:
+            self.click_frame(*SLOT_SELL_ICONS[slot_index])
+            state = self.wait_for_state(State.GE_SETUP)
         self.click_frame(*self.inventory_cell(inventory_index))
         state = self.wait_for_state(State.GE_SETUP_READY)
-        self._set_qty_price(quantity, price, qty_wait=None)
+        # qty prompt ("How many do you wish to sell?") must be open before
+        # typing - typing blind here produced qty=1 in an early live test.
+        self._set_qty_price(quantity, price, qty_wait=State.GE_ENTRY)
         state = self.detect(self.capture.grab())[0] if not self.input.dry_run else state
         if confirm:
             self.click_frame(*CONFIRM_BTN)
@@ -521,16 +571,23 @@ class GEClient:
             return result
         inv_index = new_cells.pop()
         result["inv_index"] = inv_index
+        empty_before = set(self.find_empty_slots(self.capture.grab()))
         state = self.setup_sell_offer(inv_index, quantity, sell_price,
                                       slot_index=slot_index, confirm=True,
-                                      item_id=item_id)
+                                      item_id=item_id, direct=True)
         if state is not State.GE_OPEN:
             result["error"] = f"sell did not confirm (state={state.value})"
             return result
-        if not self.wait_slot_filled(slot_index, timeout_s=fill_timeout_s):
+        # direct sell lets the game pick the slot: infer it from which
+        # empty slot disappeared
+        empty_after = set(self.find_empty_slots(self.capture.grab()))
+        sold_slots = empty_before - empty_after
+        sell_slot = sold_slots.pop() if len(sold_slots) == 1 else slot_index
+        result["sell_slot"] = sell_slot
+        if not self.wait_slot_filled(sell_slot, timeout_s=fill_timeout_s):
             result["error"] = "sell did not fill in time (offer left open)"
             return result
-        state = self.collect_offer_coins(slot_index)
+        state = self.collect_offer_coins(sell_slot)
         if state is State.GE_OFFER:
             state = self.back()
         result["final_state"] = state.value
