@@ -560,6 +560,15 @@ Only 3 F2P slots exist, so a slot is a scarce asset, not a scratch pad:
   2,728); verdict at next check-in, abort if still flat 15 min after
   the undercut. Revised stall rule: flat 10 min → reprice over/under
   print; flat 15 min after reprice → abort + collect, free the slot.
+  **Dec 24 00:44 outcomes:** platebody sell completed @2,749 after the
+  undercut (coins collected); med sell finished 68/70, last 2 units
+  aborted back to inventory rather than tie a slot for 22.5K.
+  **Editing a partially-filled offer splits it:** filled units are
+  auto-collected to inventory and the remainder re-lists at the new
+  price as a fresh offer (axe: 24 filled collected @7,126, remainder
+  16 @7,166). Partial fills can therefore be sold immediately without
+  waiting for the full quantity - prefer this over aborting a
+  plateaued-but-filling offer.
 
 ## 10. Sources
 
