@@ -45,6 +45,14 @@ class Ledger:
                           (item_id, qty, price, int(ts or time.time())))
         self.conn.commit()
 
+    def last_buy_price(self, item_id: int) -> int | None:
+        """Most recently recorded buy-fill price for item_id (sell-side
+        breakeven reference for autonomous repricing), or None."""
+        row = self.conn.execute(
+            "SELECT price FROM buys WHERE item_id=? ORDER BY ts DESC LIMIT 1",
+            (item_id,)).fetchone()
+        return int(row[0]) if row else None
+
     def bought_in_window(self, item_id: int, now: int | None = None) -> int:
         """Qty bought in the *current* buy-limit window. GE windows anchor
         at the first purchase in the window and reset fully 4h later (not

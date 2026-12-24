@@ -274,6 +274,31 @@ def cmd_relist(cfg: Config, args) -> None:
         client.close()
 
 
+def cmd_reprice(cfg: Config, args) -> None:
+    """Generic action: edit an open offer's price (pencil flow)."""
+    client = GEClient(cfg)
+    if not client.open():
+        return
+    try:
+        state = client.edit_offer_price(args.slot, args.price)
+        print(f"reprice slot {args.slot} -> {args.price:,}gp: final state={state.value}")
+    finally:
+        client.close()
+
+
+def cmd_abort(cfg: Config, args) -> None:
+    """Generic action: abort an offer, collecting items/refund to
+    inventory. Frees the slot; held stacks can be relisted later."""
+    client = GEClient(cfg)
+    if not client.open():
+        return
+    try:
+        state = client.abort_offer(args.slot)
+        print(f"abort slot {args.slot}: final state={state.value}")
+    finally:
+        client.close()
+
+
 def cmd_run(cfg: Config, args) -> None:
     client = GEClient(cfg)
     if not client.open():
@@ -308,6 +333,11 @@ def main() -> None:
     p = sub.add_parser("relist", help="abort a partial buy's remainder, collect fills, relist at sell price")
     p.add_argument("--slot", type=int, choices=range(3), required=True)
     p.add_argument("--price", type=int, default=None, help="sell price (default: fresh wiki high)")
+    p = sub.add_parser("reprice", help="edit an open offer's price")
+    p.add_argument("--slot", type=int, choices=range(3), required=True)
+    p.add_argument("--price", type=int, required=True)
+    p = sub.add_parser("abort", help="abort an offer; items/refund collected to inventory")
+    p.add_argument("--slot", type=int, choices=range(3), required=True)
     p = sub.add_parser("buy")
     p.add_argument("--item", required=True, help="search text, e.g. bones")
     p.add_argument("--qty", type=int, required=True)
@@ -338,7 +368,7 @@ def main() -> None:
     dispatch = {"prices": cmd_prices, "rank": cmd_rank, "stats": cmd_stats,
                 "checkin": cmd_checkin, "state": cmd_state, "capture": cmd_capture,
                 "probe": cmd_probe, "run": cmd_run, "trade": cmd_trade, "relist": cmd_relist,
-                "buy": cmd_buy, "sell": cmd_sell,
+                "reprice": cmd_reprice, "abort": cmd_abort, "buy": cmd_buy, "sell": cmd_sell,
                 "flip": cmd_flip}
     dispatch[args.cmd](cfg, args)
 
