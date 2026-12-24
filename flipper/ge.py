@@ -134,7 +134,8 @@ class GEClient:
         return State.UNKNOWN, matches
 
     # -- item icon matching -----------------------------------------------------
-    def fetch_icon(self, icon_file: str) -> tuple[np.ndarray, np.ndarray] | None:
+    def fetch_icon(self, icon_file: str,
+                   scale: float | None = None) -> tuple[np.ndarray, np.ndarray] | None:
         """Wiki sprite (BGR, alpha-mask) scaled to in-game size, cached in
         icons_dir. Returns None on download/decode failure."""
         import urllib.request
@@ -157,8 +158,9 @@ class GEClient:
             bgr, alpha = img[:, :, :3], img[:, :, 3]
         else:
             bgr, alpha = img, np.full(img.shape[:2], 255, np.uint8)
-        size = (max(1, round(bgr.shape[1] * ICON_SCALE)),
-                max(1, round(bgr.shape[0] * ICON_SCALE)))
+        s = ICON_SCALE if scale is None else scale
+        size = (max(1, round(bgr.shape[1] * s)),
+                max(1, round(bgr.shape[0] * s)))
         bgr = cv2.resize(bgr, size, interpolation=cv2.INTER_LINEAR)
         mask = cv2.resize((alpha > 25).astype(np.uint8) * 255, size,
                           interpolation=cv2.INTER_NEAREST)
@@ -189,6 +191,34 @@ class GEClient:
     def find_search_result(self, frame: np.ndarray, icon_file: str) -> "Match | None":
         """Exact-item match within the chatbox search-results area."""
         return self.find_icon(frame, icon_file, SEARCH_RESULTS_REGION)
+
+    def locate_inventory_item(self, frame: np.ndarray, icon_file: str,
+                              threshold: float = 0.85) -> int | None:
+        """Inventory index of an item stack by icon match. Needed when a
+        collection merges into an existing stack (no new cell appears, so
+        before/after cell-diff fails - hit live with wine 2026-12-23).
+        Inventory sprites match at scale 1.0, not the search ICON_SCALE;
+        match per occupied cell and take the best score. If several stacks
+        of the item exist, returns the strongest match (stack sizes are
+        not readable without OCR)."""
+        got = self.fetch_icon(icon_file, scale=1.0)
+        if got is None:
+            return None
+        tpl, mask = got
+        best_idx, best_score = None, threshold
+        for idx in sorted(self.occupied_inventory_cells(frame)):
+            cx, cy = self.inventory_cell(idx)
+            x1, y1 = max(0, cx - 32), max(0, cy - 28)
+            crop = frame[y1:cy + 28, x1:cx + 32]
+            if crop.shape[0] < tpl.shape[0] or crop.shape[1] < tpl.shape[1]:
+                continue
+            res = cv2.matchTemplate(crop, tpl, cv2.TM_CCORR_NORMED, mask=mask)
+            _, maxv, _, _ = cv2.minMaxLoc(np.nan_to_num(res))
+            if maxv > best_score:
+                best_idx, best_score = idx, float(maxv)
+        if best_idx is not None:
+            print(f"  inventory locate {icon_file}: cell {best_idx} score={best_score:.2f}")
+        return best_idx
 
     @staticmethod
     def _check_usable_slot(slot_index: int) -> None:

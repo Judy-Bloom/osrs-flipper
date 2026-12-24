@@ -105,6 +105,9 @@ def cmd_checkin(cfg: Config, args) -> None:
             done = client.slot_complete(frame, slot)
             prev = ledger.last_checkpoint(slot)
             line = f"  slot {slot}: progress={p:.0%}" + (" COMPLETE(green)" if done else "")
+            if prev and prev[1] < 0.15:
+                line += "  (prev checkpoint <=15% = empty-slot baseline noise; no rate yet)"
+                prev = None
             if prev and now > prev[0] and not client.find_empty_slots(frame).__contains__(slot):
                 rate = (p - prev[1]) / ((now - prev[0]) / 3600)  # fraction per hour
                 if p > prev[1] and rate > 0:

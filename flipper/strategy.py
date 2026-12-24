@@ -56,12 +56,15 @@ def rank(mapping: dict[int, ItemMapping], latest: dict[int, Latest],
         # at bucket start), so a stale /1h must not mask a fresh /5m - the
         # both-sides <=24h gate above is the anti-stale guard. Prefer /1h
         # when it is fresh (sustained volume over a 5m spike).
-        def _fresh(b, interval):
+        def _fresh(b, allowance_s):
             return (b is not None and b.timestamp is not None
-                    and 0 <= now - b.timestamp <= 2 * interval)
-        if _fresh(oh, 3600):
+                    and 0 <= now - b.timestamp <= allowance_s)
+        # /1h publishes ~1.4h late (observed bucket age 2.4h); allow 3h.
+        # Calibrated 2026-12-23: 5m-scaled volumes understated wine flow
+        # 11x vs /1h and wrecked its ETA (model 1.3h vs actual 5min).
+        if _fresh(oh, 3 * 3600):
             bucket, scale = oh, 1
-        elif _fresh(fm, 300):
+        elif _fresh(fm, 2 * 300):
             bucket, scale = fm, 12
         else:
             continue

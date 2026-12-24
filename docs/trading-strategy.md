@@ -511,16 +511,32 @@ Only 3 F2P slots exist, so a slot is a scarce asset, not a scratch pad:
   (capture-only) so fill rates come from data, not memory; the completion
   loop records a checkpoint every poll.
 
-  **Calibration log — 2026-12-23 first placements (10% share model):**
-  placed 23:27 med helm buy 70@10,863 (model cycle eta 1.5h), 23:29 wine
-  buy 200@1,211 (model buy-rate eta 1.3h), 23:28 darts sell 300K@30.
-  Observed: wine filled ~81% within ~4 min (far faster than model - best
-  bid captures instant-sell flow well above 10%); med helm burst to ~40%
-  in ~2 min then stalled (+1-2% over the next ~4 min - burst-then-queue,
-  so early % is not a sustainable rate); darts ~10% and flat between
-  samples. Lesson: do not extrapolate the first minutes; use checkpoint
-  deltas over ≥15 min, and expect med-helm-style mid-price items to stall
-  mid-fill. Queue-share 0.10 stays until ≥15-min rates say otherwise.
+  **Calibration log — completed cycle 2026-12-23/24 (10% share model):**
+  - Wine buy 200@1,211: placed 23:29:49, green 23:35:11 (≤5.4 min).
+    Implied share ≈13% of **/1h** low flow (16,808/h) - the 10% model is
+    right; the old 5m-scaled volume (1,512/h) understated flow 11× and
+    wrecked the ETA (model 1.3h). Ranking now prefers /1h with a 3h
+    publication allowance (observed /1h bucket age ~2.4h).
+  - Rune med helm buy 70@10,863: burst to 42% in ~4 min, plateaued at
+    45.2% for ~6 min of polls, green by ~00:02 (≤35 min wall incl. an
+    idle disconnect). Implied buy share ≳8% of /1h low flow - consistent
+    with 10%. Lesson: mid-fill plateaus happen; don't abort on <10 min
+    of flat polls, do abort on a ≥15 min stall (checkpoint rule).
+  - Adamant dart sell 300K@30 (best ask, untaxed): green by ~00:02
+    (≤34 min wall). Bar-implied rate (~950K/h in the 23:32-23:40 window)
+    exceeds the /1h high bucket (233K/h): best-ask exits capture
+    essentially all instant-buy flow, so the queue-share model does not
+    apply to them. Cash collected: +9.0M (inventory 15.19M after).
+  - Sell-leg discipline worked: wine sell @1,237 (margin +2/unit) was
+    aborted same-session; med helm sell skipped at high 11,023 (margin
+    −60) and re-listed at 11,318 (+229) when the high recovered. Held
+    inventory (wine 219, bones 10) costs no slot - only list a sell
+    when the net margin clears the slot floor.
+  - Collection merged wine into existing stacks (no new cell), breaking
+    cell-diff locating; `locate_inventory_item` (per-cell icon match at
+    scale 1.0) is the fix - verified med→cell2 @0.89, wine→cell4 @0.93.
+  Queue-share stays 0.10 against /1h volumes; recheck after the next
+  two completed cycles (axe/platebody placed 00:06-00:07 Dec 24).
 
 ## 10. Sources
 
