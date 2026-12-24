@@ -569,6 +569,16 @@ Only 3 F2P slots exist, so a slot is a scarce asset, not a scratch pad:
   16 @7,166). Partial fills can therefore be sold immediately without
   waiting for the full quantity - prefer this over aborting a
   plateaued-but-filling offer.
+  **Dec 24 00:53 axe close-out:** partial sell 24@7,494 completed
+  (green 00:51:06, coins collected). Remainder buy 16@7,166 sat at 0%
+  for ~10 in-world min because the axe low print had risen to 7,398 -
+  our bid was under the market and queue share was effectively zero;
+  repricing to market would flip the margin negative vs the 7,494
+  high, so the remainder was aborted (114,656gp refunded) instead of
+  bumped. Rule: reprice only while post-bump margin stays ≥ slot
+  floor per unit; if the market has moved through your margin, abort
+  and re-rank. All 3 slots free at 00:53; wine margin 0 (high 1,235)
+  - still held in inventory, relist only at high ≥ ~1,290.
 
 ## 10. Sources
 
