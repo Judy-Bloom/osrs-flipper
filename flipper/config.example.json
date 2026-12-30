@@ -1,0 +1,11 @@
+{
+  "game_mode": "main",
+  "expected_account_hash": 1234567890123456789,
+  "expected_rsn": "Your RSN",
+  "max_held_inventory_basis_gp": 2418387,
+  "max_held_inventory_stacks": 0,
+  "held_inventory_resume_frac": 0.9,
+  "min_inventory_free_slots": 3,
+  "stack_clear_weight_gp": 25,
+  "stack_soft_cap": 12
+}

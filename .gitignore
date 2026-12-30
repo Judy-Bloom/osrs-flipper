@@ -22,6 +22,13 @@ Thumbs.db
 __pycache__/
 .venv/
 *.db
-flipper/debug/*.png
+flipper/debug/*
+!flipper/debug/.gitkeep
 flipper/config.json
 flipper/icons/
+live.pid
+*.egg-info/
+*.db-wal
+*.db-shm
+debug/
+logs/

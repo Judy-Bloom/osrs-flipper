@@ -34,21 +34,43 @@ class Vision:
                     self.templates[p.stem] = img
 
     def find(self, frame: np.ndarray, name: str,
-             threshold: float | None = None) -> Match | None:
+             threshold: float | None = None,
+             roi: tuple[int, int, int, int] | None = None) -> Match | None:
+        """Template match, optionally restricted to ``roi=(x1,y1,x2,y2)``
+        (clamped to frame bounds, ints). Returned ``Match.x/y`` stay in
+        full-frame coordinates (ROI offset added back), so ``center`` is
+        unchanged versus a full-frame search. ``roi=None`` (default)
+        keeps the original full-frame behaviour for every caller."""
         tpl = self.templates.get(name)
         if tpl is None or tpl.shape[0] > frame.shape[0] or tpl.shape[1] > frame.shape[1]:
             return None
-        res = cv2.matchTemplate(frame, tpl, cv2.TM_CCOEFF_NORMED)
+        ox = oy = 0
+        view = frame
+        if roi is not None:
+            x1, y1, x2, y2 = (int(v) for v in roi)
+            x1 = max(0, min(x1, frame.shape[1]))
+            y1 = max(0, min(y1, frame.shape[0]))
+            x2 = max(0, min(x2, frame.shape[1]))
+            y2 = max(0, min(y2, frame.shape[0]))
+            if x2 - x1 < tpl.shape[1] or y2 - y1 < tpl.shape[0]:
+                return None
+            view = frame[y1:y2, x1:x2]
+            ox, oy = x1, y1
+        res = cv2.matchTemplate(view, tpl, cv2.TM_CCOEFF_NORMED)
         _, maxv, _, maxloc = cv2.minMaxLoc(res)
         thr = self.threshold if threshold is None else threshold
         if maxv < thr:
             return None
-        return Match(name, float(maxv), maxloc[0], maxloc[1], tpl.shape[1], tpl.shape[0])
+        return Match(name, float(maxv), maxloc[0] + ox, maxloc[1] + oy,
+                     tpl.shape[1], tpl.shape[0])
 
-    def find_all(self, frame: np.ndarray) -> dict[str, Match]:
+    def find_all(self, frame: np.ndarray,
+                 roi_map: dict[str, tuple[int, int, int, int]] | None = None
+                 ) -> dict[str, Match]:
         out = {}
         for name in self.templates:
-            m = self.find(frame, name)
+            roi = roi_map.get(name) if roi_map else None
+            m = self.find(frame, name, roi=roi)
             if m:
                 out[name] = m
         return out
