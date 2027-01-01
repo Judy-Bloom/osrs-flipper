@@ -323,7 +323,13 @@ recomputed on that capped `S` (the candidate is rejected if the realistic margin
 misses the mode floor). A missing/stale 5m bucket (older than
 `entry_five_min_max_age_s = 900s` from bucket start) rejects the candidate in
 awake mode while `entry_five_min_sell_guard` is on — zero-5m-flow items never pass
-on a spike print. Sleep mode is unaffected by this guard. The same cap applies to
+on a spike print. One shared function (`strategy.buy_sell_evidence`) decides
+this cap for both ranking and the supervisor Confirm recheck: if the newest
+bucket is unusable, the newest prior bucket within
+`entry_five_min_fallback_max_age_s` (default 1200s; 0 disables) may cap `S`
+only together with a fresh latest high print (within
+`placement_max_age_h`), at `min(prior avg_high, latest high)` — there is no
+latest-only or hourly-only tier. Sleep mode is unaffected by this guard. The same cap applies to
 supervisor fresh sell pricing (`_fresh_sell_price`, freshness window 600s) so
 planned sell, entry margin and stall step-down targets all use the realistic `S`.
 Awake candidates must also model `E_roi_h >= min_e_roi_h = 0.008` (ROI per hour
@@ -1104,6 +1110,7 @@ max_price_age_h = 24            # hard, already present
 placement_max_age_h = 0.25      # awake: both sides <=15min for new offers (2026-12-24; VW3 + 5m avg_high guards enforce realism)
 placement_max_age_sleep_h = 6.0 # sleep: both sides <=6h (unchanged)
 entry_five_min_sell_guard = True; entry_five_min_max_age_s = 900  # awake 5m-capped S
+entry_five_min_fallback_max_age_s = 1200  # prior-bucket tier (needs fresh latest high); 0 disables
 min_profit_per_slot_hour_gp = 2_000.0       # awake absolute E_gph floor (restored 2026-12-27, §0.2)
 min_e_roi_h = 0.008                         # awake E_roi_h floor (2.0% awake margin per §36)
 min_e_roi_h_sleep = 0.0025                  # sleep E_roi_h floor (unchanged)
@@ -2849,7 +2856,13 @@ unchanged):
   `world_next_page` template only when the target is above the readable
   page max (bounded 10 pages); once found, the target row is clicked and
   Confirm follows (max 3 rounds). On the 1435x949 frame world 418 is
-  page 3, right column row 9 -> click (724,449). Hardcore
+  page 3, right column row 9 -> click (724,449). After a login-world-box
+  click, relogin waits up to 3.0s for the selector to render and never
+  falls through to a Play Now click during that transition (a stale
+  login frame previously let Play Now's coordinate land on world row 334
+  in the newly opened selector, switching 418 -> 334 -> back to 418);
+  regression: `test_world_box_click_does_not_click_play_during_selector_transition`.
+  Hardcore
   still refuses the main-game world switcher; legacy `world_free_row`
   world 301 selection remains only when no default world is configured.
   The currently logged-in character is not forcibly logged out; the
@@ -2878,3 +2891,35 @@ unchanged):
   stays offline-tested and falls back to the existing search).
 - **Relogin timeout**: `GEClient.relogin` default timeout raised 45s ->
   75s to cover OCR + page scan + world confirmation.
+
+## 41. 2026-12-31 - Unified buy thesis, refusal codes, bounded retries (offline-tested only)
+
+- **One thesis evaluation:** `strategy.buy_sell_evidence` (see §2.2) is
+  shared by `rank` and `Supervisor._buy_sell_thesis_recheck`;
+  `Supervisor._evaluate_buy_thesis` adds the min-cycle-profit,
+  min-order-value and mode gp/slot-hour floors (awake/AFK/sleep exactly
+  as in `rank`, via `strategy.slot_hour_floor_gp`) and now runs both at
+  Confirm and pre-click (after final sizing in `_place_buys`, in the
+  patient loop, and for replacement buys), so doomed orders drop with
+  zero UI clicks. The recheck evaluates tier 1 first and only fetches
+  the extra 5-minute buckets (and latest row) when tier 1 gives no cap,
+  so the common Confirm path makes no extra price requests. Every
+  pre-click thesis drop emits one `buy_precheck_refused` audit event.
+- **Specific refusals + bounded retries:** `_before_buy_confirm` still
+  returns a plain bool but records a stable paren-free code
+  (`_last_buy_confirm_refusal`, e.g. `cash_buffer`,
+  `thesis:no_sell_evidence`, `thesis:margin`, `thesis:error`,
+  `thesis:slot_hour_rate`); the hook wrapper returns `(False, code)` so
+  GE reports `preconfirm:<code>`. Same-item retries (3-try / 9-per-slot /
+  12-global caps unchanged, `_ensure_open` re-checked before each retry)
+  now apply only to the transient UI allowlist
+  (`_is_transient_preconfirm_refusal`); economic/state refusals get one
+  attempt, then the preconfirm-skip cooldown and rotation.
+- **GE flow:** after the Buy icon the flow accepts GE_SETUP or
+  GE_SEARCH (skipping the SEARCH_ICON click when search is already
+  open); search recovery clicks BACK once from GE_SEARCH (never Escape,
+  which closed the whole GE in logged cases) and clicks nothing in
+  UNKNOWN; listed refusal sites recover live before returning; entry
+  verification settles ~0.2s x3 on a fresh frame before any retype.
+  Offline tests: `tests/test_flip_pipeline_robustness.py`. Not
+  live-proven; the supervised live canary gate still applies.

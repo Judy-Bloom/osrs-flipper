@@ -2397,12 +2397,32 @@ class GEClient:
         except TypeError:
             return self.wait_for_state(State.GE_OPEN)
 
-    def wait_for_state(self, target: State, timeout_s: float = 10.0) -> State:
-        """Poll detect() (via _observed_state) until `target` or timeout.
-        In dry-run the screen never changes, so return immediately."""
+    def wait_for_states(self, targets, timeout_s: float = 10.0) -> State:
+        """Poll detect() (via _observed_state) until any of `targets` or
+        timeout; returns the matched state or the last observed state.
+        Same panic checks/polling/deadline/dry-run behaviour as
+        wait_for_state.  Clients/tests that stub the instance attribute
+        ``wait_for_state`` keep working: when it is instance-patched we
+        delegate to it once per target (in order) instead of polling."""
+        targets = tuple(targets)
+        _stub = self.__dict__.get("wait_for_state")
+        if _stub is not None:
+            last = State.UNKNOWN
+            for _t in targets:
+                try:
+                    last = _stub(_t, timeout_s=timeout_s)
+                except TypeError:
+                    last = _stub(_t)
+                if last in targets:
+                    return last
+            return last
+        return self._poll_for_states(targets, timeout_s=timeout_s)
+
+    def _poll_for_states(self, targets, timeout_s: float = 10.0) -> State:
+        targets = tuple(targets)
         assert self.capture
         if self.input.dry_run:
-            print(f"  [dry-run] would wait for {target.value}")
+            print(f"  [dry-run] would wait for {targets[0].value}")
             return self._observed_state()[0]
         deadline = time.monotonic() + float(timeout_s)
         # Wall-clock deadline is authoritative: max_polls is scaled to
@@ -2412,7 +2432,7 @@ class GEClient:
         for _ in range(max_polls):
             self._assert_not_panicked()
             state = self._observed_state()[0]
-            if state is target:
+            if state in targets:
                 return state
             now = time.monotonic()
             if now >= deadline:
@@ -2420,8 +2440,14 @@ class GEClient:
             elapsed = now - (deadline - float(timeout_s))
             interval = 0.12 if elapsed < 1.0 else 0.2
             self._sleep(min(interval, max(0.0, deadline - now)))
-        print(f"  !! timed out waiting for {target.value} (last={state.value})")
+        print(f"  !! timed out waiting for "
+              f"{'/'.join(t.value for t in targets)} (last={state.value})")
         return state
+
+    def wait_for_state(self, target: State, timeout_s: float = 10.0) -> State:
+        """Poll detect() (via _observed_state) until `target` or timeout.
+        In dry-run the screen never changes, so return immediately."""
+        return self._poll_for_states((target,), timeout_s=timeout_s)
 
     @staticmethod
     def search_result_cell(index: int) -> tuple[int, int]:
@@ -3396,6 +3422,11 @@ class GEClient:
                 world_target = _dw
         login_world_selected = bool(world_target is None)
         login_box_clicks = 0
+        # Monotonic time of the last world-box click while waiting for the
+        # world selector to render.  The login screen can be observed for a
+        # beat after the click; clicking Play Now during that transition
+        # lands on a world row in the selector and switches to a wrong world.
+        box_clicked_at = None
         switch_page_clicks = 0
         # Members-world recovery (F2P account left on a members world):
         # [Switch World] click cap, then a select-row -> Confirm local
@@ -3435,6 +3466,17 @@ class GEClient:
             self._assert_not_panicked()
             state, _frame, matches = self._observed_state()
             last_state = state
+            if state is State.WORLD_SWITCHER:
+                box_clicked_at = None
+            elif state is State.LOGIN_PLAY and box_clicked_at is not None:
+                # Give the selector transition time to render instead of
+                # falling through to a Play Now click inside the switcher.
+                if time.monotonic() - box_clicked_at < 3.0:
+                    self._sleep(0.4)
+                    continue
+                box_clicked_at = None
+            elif box_clicked_at is not None:
+                box_clicked_at = None
             if state is State.LOGIN_MEMBERS_WORLD:
                 # Hardcore Worlds are members-only: an unexpected
                 # members-world dialog must never auto-switch to the
@@ -3587,29 +3629,38 @@ class GEClient:
                 switch_page_clicks = 0
                 continue
             if (state is State.LOGIN_PLAY and not login_world_selected):
-                cur_world = self._read_login_world(_frame)
-                if cur_world == world_target:
+                if switch_step == "confirm":
+                    # Clicking the already-current target row closed the
+                    # selector immediately; the target world is selected.
+                    print("  world switcher: target row closed selector - "
+                          "world selected")
                     login_world_selected = True
+                    switch_step = "select"
                 else:
-                    box_pt = self._login_world_box_center(_frame)
-                    if box_pt is not None and login_box_clicks < 2:
-                        print(f"  login world selector: current={cur_world} "
-                              f"target={world_target}; opening world "
-                              f"switcher at {box_pt}")
-                        self.click_frame(*box_pt)
-                        if getattr(self.input, "dry_run", True):
-                            self.last_relogin_failure_reason = "dry_run_click"
-                            return False
-                        login_box_clicks += 1
-                        self._settle_sleep(0.5, sigma=0.30, max_factor=2.0)
-                        continue
-                    if box_pt is None:
-                        print("  login world selector not found; continuing "
-                              "with current world")
+                    cur_world = self._read_login_world(_frame)
+                    if cur_world == world_target:
+                        login_world_selected = True
                     else:
-                        print("  login world selector did not open world "
-                              "switcher; continuing with current world")
-                    login_world_selected = True
+                        box_pt = self._login_world_box_center(_frame)
+                        if box_pt is not None and login_box_clicks < 2:
+                            print(f"  login world selector: current={cur_world} "
+                                  f"target={world_target}; opening world "
+                                  f"switcher at {box_pt}")
+                            self.click_frame(*box_pt)
+                            if getattr(self.input, "dry_run", True):
+                                self.last_relogin_failure_reason = "dry_run_click"
+                                return False
+                            login_box_clicks += 1
+                            box_clicked_at = time.monotonic()
+                            self._settle_sleep(0.5, sigma=0.30, max_factor=2.0)
+                            continue
+                        if box_pt is None:
+                            print("  login world selector not found; continuing "
+                                  "with current world")
+                        else:
+                            print("  login world selector did not open world "
+                                  "switcher; continuing with current world")
+                        login_world_selected = True
             if state in clicks:
                 if state_clicks.get(state.value, 0) >= 4:
                     print(f"  relogin stuck on {state.value} after 4 clicks - "
@@ -6956,24 +7007,41 @@ class GEClient:
     def _recover_from_search_failure(self) -> State:
         """Recover from a failed search WITHOUT leaving the GE interface.
 
-        Already GE_OPEN: return immediately (no Escape, no sleep).
-        GE_SEARCH (search prompt open over GE): one Escape, then a
-        bounded early-exit poll (max 8 polls, 0.6s monotonic deadline,
-        <=0.08s between polls) for GE_OPEN; a setup screen reached via
-        the Escape exits via the in-GE BACK path. If the screen is
-        ever not a GE screen (UNKNOWN = world/outside GE in this
-        enum), click nothing further (never hammer, never trigger a
-        world->clerk re-open from here). Never clicks a result cell.
-        PanicHalt propagates
-        (it is a BaseException, not caught by ``except Exception``)."""
+        Already GE_OPEN: return immediately (no click, no sleep).
+        GE_SEARCH (search prompt open over GE): click BACK once
+        (re-observing the state immediately before the click; BACK
+        from GE_SEARCH returns to the setup/list inside the GE -
+        Escape here closed the WHOLE GE in every logged live case),
+        then a bounded early-exit poll (max 8 polls, 0.6s monotonic
+        deadline, <=0.08s between polls) for GE_OPEN; a setup screen
+        reached exits via the in-GE BACK path.  BACK is only ever
+        clicked from GE_SEARCH/GE_SETUP/GE_SETUP_READY/GE_OFFER,
+        immediately re-verified.  If the screen is ever not a GE
+        screen (UNKNOWN = world/outside GE in this enum), click
+        nothing (never hammer, never trigger a world->clerk re-open
+        from here).  There is no Escape fallback.  Never clicks a
+        result cell.  PanicHalt propagates (it is a BaseException,
+        not caught by ``except Exception``)."""
         state = self._observed_state()[0]
         if state is State.GE_OPEN:
             return state
         if state is State.GE_SEARCH:
-            try:
-                self._press_escape()
-            except Exception:
-                pass
+            # Re-observe immediately before clicking BACK.
+            state = self._observed_state()[0]
+            if state is State.GE_SEARCH:
+                try:
+                    self._click_frame_verified(*BACK_BTN)
+                except PanicHalt:
+                    raise
+                except Exception:
+                    pass
+            elif state is State.GE_OPEN:
+                return state
+            elif state in (State.GE_SETUP, State.GE_SETUP_READY,
+                           State.GE_OFFER):
+                return self._safe_back_to_open()
+            else:
+                return state
             deadline = time.monotonic() + 0.6
             for _ in range(8):
                 _panic = getattr(self, "_assert_not_panicked", None)
@@ -6991,14 +7059,56 @@ class GEClient:
                 self._sleep(min(0.08, max(0.0, deadline - now)))
             if state is State.GE_OPEN:
                 return state
-            if state in (State.GE_ENTRY, State.GE_SETUP,
-                         State.GE_SETUP_READY, State.GE_OFFER):
+            if state in (State.GE_SETUP, State.GE_SETUP_READY,
+                        State.GE_OFFER):
                 return self._safe_back_to_open()
             return state
-        if state in (State.GE_ENTRY, State.GE_SETUP,
-                     State.GE_SETUP_READY, State.GE_OFFER):
+        if state in (State.GE_SETUP, State.GE_SETUP_READY, State.GE_OFFER):
             return self._safe_back_to_open()
         return state
+
+    def _recover_quietly(self) -> None:
+        """Best-effort search/setup recovery after a refusal that
+        leaves a screen open.  Recovery errors never mask the refusal;
+        PanicHalt always propagates."""
+        try:
+            self._recover_from_search_failure()
+        except PanicHalt:
+            raise
+        except Exception:
+            pass
+
+    def _verify_setup_entry_settled(self, frame_now, quantity, price,
+                                    side="buy", item_id=None):
+        """verify_setup_entry with a stale-frame settle (live only):
+        the price/qty field can still show the old guide price for a
+        moment after typing, so on a first failure re-grab and
+        re-verify up to 3 times ~0.2s apart, only while the state is
+        still GE_SETUP_READY, before counting it as a mismatch (and
+        retyping).  Returns (ok, detail, frame) where frame is the
+        frame that passed (or the last frame tried); verify thresholds
+        are unchanged.  PanicHalt propagates."""
+        ok, detail = self.verify_setup_entry(
+            frame_now, quantity, price, side=side, item_id=item_id)
+        if ok or getattr(self.input, "dry_run", True):
+            return ok, detail, frame_now
+        for _ in range(3):
+            self._sleep(0.2)
+            try:
+                state_now, frame_try, _mm = self._observed_state()
+            except PanicHalt:
+                raise
+            except Exception:
+                break
+            if state_now is not State.GE_SETUP_READY:
+                break
+            frame_now = frame_try
+            ok, detail = self.verify_setup_entry(
+                frame_now, quantity, price, side=side, item_id=item_id)
+            log.debug("verify entry settle: %s", detail)
+            if ok:
+                break
+        return ok, detail, frame_now
 
     def setup_buy_offer(self, item_name: str, quantity: int, price: int,
                         slot_index: int = 0, result_index: int = 0,
@@ -7070,19 +7180,27 @@ class GEClient:
         elif slot_index not in self.find_empty_slots(frame):
             print("  !! buy slot not verified empty")
             return self._refuse_setup("slot_not_empty")
-        # 1) empty slot -> buy icon
+        # 1) empty slot -> buy icon.  The game sometimes goes straight
+        # to the search prompt (GE_SEARCH) instead of GE_SETUP-ready.
         bx, by = SLOT_BUY_ICONS[slot_index]
         self.click_frame(bx, by)
-        state = self.wait_for_state(State.GE_SETUP)
-        if state is not State.GE_SETUP:
+        state = self.wait_for_states((State.GE_SETUP, State.GE_SEARCH))
+        if state is State.GE_SEARCH:
+            pass  # search already open: skip the SEARCH_ICON click
+        elif state is State.GE_SETUP:
+            # 2) open item search
+            self._click_frame_verified(*SEARCH_ICON)
+            state = self.wait_for_state(State.GE_SEARCH)
+            if state is not State.GE_SEARCH:
+                self.save_failure("buy_search_never_appeared", state.value)
+                if live:
+                    self._recover_quietly()
+                return self._refuse_setup("search_never_appeared")
+        else:
             self.save_failure("buy_setup_never_appeared", state.value)
+            if live:
+                self._recover_quietly()
             return self._refuse_setup("setup_never_appeared")
-        # 2) open item search
-        self._click_frame_verified(*SEARCH_ICON)
-        state = self.wait_for_state(State.GE_SEARCH)
-        if state is not State.GE_SEARCH:
-            self.save_failure("buy_search_never_appeared", state.value)
-            return self._refuse_setup("search_never_appeared")
         # 3) type the item name (search prompt in chatbox) — re-verify
         # on a FRESH frame immediately before typing: prompt must still
         # be the live GE_SEARCH state with its template matched.
@@ -7114,6 +7232,8 @@ class GEClient:
                 self.save_failure("buy_search_prompt_lost",
                                   "search prompt gone before typing",
                                   frame=_fresh)
+                if live:
+                    self._recover_quietly()
                 return self._refuse_setup("search_prompt_lost")
             # Initial clear (live only): leftover text from a prior
             # candidate must not survive into this query.
@@ -7132,6 +7252,8 @@ class GEClient:
                 self.save_failure("buy_search_prompt_lost",
                                   "search prompt gone after initial clear",
                                   frame=_fresh)
+                if live:
+                    self._recover_quietly()
                 return self._refuse_setup("search_prompt_lost")
         _fast_type = getattr(self.input, "type_text_fast", None)
         if callable(_fast_type):
@@ -7185,6 +7307,8 @@ class GEClient:
                     self.save_failure("buy_search_prompt_lost",
                                       "search prompt gone before retype",
                                       frame=_rb_frame)
+                    if live:
+                        self._recover_quietly()
                     return self._refuse_setup("search_prompt_lost")
                 _burst_n = max(28, len(str(item_name)) + 12)
                 _burst = getattr(self.input, "press_backspace_burst", None)
@@ -7199,6 +7323,8 @@ class GEClient:
                 if not self._search_prompt_open_now():
                     self.save_failure("buy_search_prompt_lost",
                                       "search prompt gone after backspaces")
+                    if live:
+                        self._recover_quietly()
                     return self._refuse_setup("search_prompt_lost")
                 self._settle_sleep(0.10, sigma=0.30, max_factor=2.2)
                 self._ui_event("FLOW", f"buy_search_retype item={item_name!r} readback={_rb1!r}")
@@ -7247,7 +7373,7 @@ class GEClient:
         # 4) pick the result: dual-gate icon shortlist over the 6 cells,
         #    then (live Confirm only) OCR label tie-breaking. For Confirm,
         #    two checks ~0.4s apart (live) must agree on the same
-        #    shortlist; failure recovers via Escape/BACK and never falls
+        #    shortlist; failure recovers via BACK and never falls
         #    back to a blind cell index.
         clicked = False
         if icon_file:
@@ -7473,10 +7599,14 @@ class GEClient:
         state = self.wait_for_state(State.GE_SETUP_READY)
         if state is not State.GE_SETUP_READY:
             self.save_failure("buy_setup_ready_never_appeared", state.value)
+            if live:
+                self._recover_quietly()
             return self._refuse_setup("setup_ready_never_appeared")
         # 5) quantity, then price
         if not self._set_qty_price(quantity, price):
             self.save_failure("buy_entry_failed", item_name)
+            if live:
+                self._recover_quietly()
             return self._refuse_setup("entry_failed")
         # 6) confirm only on explicit request
         if not confirm:
@@ -7491,6 +7621,7 @@ class GEClient:
         if state_now is not State.GE_SETUP_READY:
             print(f"  !! unexpected state before Confirm: {state_now.value}")
             self.save_failure("buy_unexpected_state_before_confirm", state_now.value, frame=frame_now)
+            self._recover_quietly()
             return self._refuse_setup("preconfirm:unexpected_state")
         ok_icon, detail_icon = self.verify_setup_icon(frame_now, icon_file)
         log.debug("verify icon: %s", detail_icon)
@@ -7507,7 +7638,8 @@ class GEClient:
                 self.save_failure("buy_setup_icon_failed", detail_h, frame=frame_h if frame_h is not None else frame_now)
                 self._safe_back_to_open()
                 return self._refuse_setup("icon_mismatch")
-        ok, detail = self.verify_setup_entry(frame_now, quantity, price, side="buy", item_id=item_id)
+        ok, detail, frame_now = self._verify_setup_entry_settled(
+            frame_now, quantity, price, side="buy", item_id=item_id)
         log.debug("verify: %s", detail)
         self._ui_event("VERIFY_ENTRY", f"buy ok={ok}: {detail}")
         attempts = 1
@@ -7525,7 +7657,8 @@ class GEClient:
                 ok, detail = False, f"state {state_now.value} after entry retry"
                 print(f"  !! {detail} - backing out, NOT confirming")
                 break
-            ok, detail = self.verify_setup_entry(frame_now, quantity, price, side="buy", item_id=item_id)
+            ok, detail, frame_now = self._verify_setup_entry_settled(
+                frame_now, quantity, price, side="buy", item_id=item_id)
             log.debug("verify (attempt %s): %s", attempts, detail)
         if not ok:
             print("  !! setup entry failed verification - backing out, NOT confirming")
@@ -7704,11 +7837,15 @@ class GEClient:
             state = self.wait_for_state(State.GE_SETUP)
             if state is not State.GE_SETUP:
                 self.save_failure("sell_setup_never_appeared", state.value)
+                if live:
+                    self._recover_quietly()
                 return self._refuse_setup("setup_never_appeared")
         self._click_frame_verified(*self.inventory_cell(inventory_index))
         state = self.wait_for_state(State.GE_SETUP_READY)
         if state is not State.GE_SETUP_READY:
             self.save_failure("sell_ready_never_appeared", state.value)
+            if live:
+                self._recover_quietly()
             return self._refuse_setup("ready_never_appeared")
         # Live Confirm: never rely on All (it sums sibling stacks, e.g.
         # 1696+1=1697 != tracked 1696). Explicitly type quantity instead.
@@ -7723,6 +7860,8 @@ class GEClient:
             self._sleep(0.2)
         if not self._set_qty_price(set_qty_arg, price):
             self.save_failure("sell_entry_failed", f"inv {inventory_index}")
+            if live:
+                self._recover_quietly()
             return self._refuse_setup("entry_failed")
         if not confirm:
             print("  stopping before Confirm (confirm=False)")
@@ -7734,6 +7873,7 @@ class GEClient:
         state_now, frame_now, _mm = self._observed_state()
         if state_now is not State.GE_SETUP_READY:
             self.save_failure("sell_unexpected_state_before_confirm", state_now.value, frame=frame_now)
+            self._recover_quietly()
             return self._refuse_setup("preconfirm:unexpected_state")
         ok_icon, detail_icon = self.verify_setup_icon(frame_now, icon_file)
         log.debug("verify icon: %s", detail_icon)
@@ -7750,7 +7890,8 @@ class GEClient:
                 self.save_failure("sell_setup_icon_failed", detail_h, frame=frame_h if frame_h is not None else frame_now)
                 self._safe_back_to_open()
                 return self._refuse_setup("icon_mismatch")
-        ok, detail = self.verify_setup_entry(frame_now, quantity, price, side="sell", item_id=item_id)
+        ok, detail, frame_now = self._verify_setup_entry_settled(
+            frame_now, quantity, price, side="sell", item_id=item_id)
         log.debug("verify: %s", detail)
         self._ui_event("VERIFY_ENTRY", f"sell ok={ok}: {detail}")
         attempts = 1
@@ -7769,7 +7910,8 @@ class GEClient:
                 ok, detail = False, f"state {state_now.value} after entry retry"
                 print(f"  !! {detail} - backing out, NOT confirming")
                 break
-            ok, detail = self.verify_setup_entry(frame_now, quantity, price, side="sell", item_id=item_id)
+            ok, detail, frame_now = self._verify_setup_entry_settled(
+                frame_now, quantity, price, side="sell", item_id=item_id)
             log.debug("verify (attempt %s): %s", attempts, detail)
         if not ok:
             print("  !! setup entry failed verification - backing out, NOT confirming")

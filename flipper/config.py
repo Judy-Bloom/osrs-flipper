@@ -218,6 +218,11 @@ class Config:
     entry_low_flow_vw_tol: float = 0.02
     entry_low_flow_min_vol_15m: int = 20
     entry_five_min_max_age_s: int = 900
+    # Prior-bucket sell-evidence fallback (strategy.buy_sell_evidence):
+    # when the newest 5m bucket has no usable avg_high (or is older than
+    # entry_five_min_max_age_s), a prior bucket up to this age may cap the
+    # sell price only alongside a fresh latest high print. 0 disables.
+    entry_five_min_fallback_max_age_s: int = 1200
     max_oldest_active_side_h: float = 1.0  # longest tolerated side age, awake
     max_oldest_sleep_side_h: float = 2.0   # ... while asleep
     # /1h timestamps are interval STARTS and hourly aggregates publish
@@ -638,6 +643,8 @@ class Config:
         req(self.placement_max_age_h > 0, "placement_max_age_h must be positive")
         req(self.placement_max_age_sleep_h > 0, "placement_max_age_sleep_h must be positive")
         req(self.entry_five_min_max_age_s > 0, "entry_five_min_max_age_s must be positive")
+        req(self.entry_five_min_fallback_max_age_s >= 0,
+            "entry_five_min_fallback_max_age_s must be non-negative (0 disables)")
         req(self.max_oldest_active_side_h > 0, "max_oldest_active_side_h must be positive")
         req(self.max_oldest_sleep_side_h > 0, "max_oldest_sleep_side_h must be positive")
         req(self.hourly_bucket_max_age_s > 0, "hourly_bucket_max_age_s must be positive")

@@ -81,7 +81,8 @@ BANK_STANDDOWN_DURATIONS = {
     "bank_close_failed": 120.0,
 }
 BANK_SAFETY_REASONS = frozenset(BANK_STANDDOWN_DURATIONS)
-from .strategy import fresh_side_price, human_buy_qty, quote, rank
+from .strategy import (buy_sell_evidence, fresh_side_price, human_buy_qty,
+                       quote, rank, slot_hour_floor_gp)
 from .seasonality import sleep_windows_from_cfg, window_flows_from_rows
 
 USABLE_SLOTS = (0, 1, 2)
@@ -150,6 +151,49 @@ def _int_or_none(v):
         return int(v)
     except (TypeError, ValueError):
         return None
+
+
+# Pre-Confirm refusal reasons worth retrying on the SAME item (transient
+# UI/vision refusals a later attempt in this cycle can fix).  Everything
+# else - notably every other ``preconfirm:*`` economic/state refusal,
+# ``bridge_unavailable`` and ``missing_identity`` - gets exactly one
+# attempt, then a preconfirm-skip cooldown and rotation to the next
+# candidate.  ``unknown`` covers legacy clients that set no reason.
+TRANSIENT_PRECONFIRM_REASONS = frozenset({
+    "live_not_ready", "not_ge_open", "setup_never_appeared",
+    "search_never_appeared", "search_prompt_lost", "search_query_mismatch",
+    "icon_search_failed", "search_label_ambiguous",
+    "search_label_unresolved", "setup_ready_never_appeared",
+    "entry_failed", "entry_mismatch", "total_mismatch", "name_ocr",
+    "icon_mismatch", "slot_not_empty", "preconfirm:unexpected_state",
+    "unknown",
+})
+
+
+def _thesis_code_for_why(why) -> str:
+    """Map a ``_buy_sell_thesis_recheck`` why-string to a stable
+    paren-free thesis code: missing quotes/evidence ->
+    ``thesis:no_sell_evidence``; invalid values, normalization failure
+    or recheck error -> ``thesis:error``; only a genuine after-tax
+    margin shortfall -> ``thesis:margin``."""
+    s = str(why or "")
+    if ("no fresh 5m avg_high" in s or "missing planned sell" in s
+            or "no fresh executable sell quote" in s):
+        return "thesis:no_sell_evidence"
+    if "invalid" in s or "normalized sell price" in s \
+            or "thesis recheck error" in s:
+        return "thesis:error"
+    if "nets" in s and "< required" in s:
+        return "thesis:margin"
+    return "thesis:error"
+
+
+def _is_transient_preconfirm_refusal(reason) -> bool:
+    """True iff a pre-Confirm refusal reason is in the transient
+    allowlist (exact match on the full reason; reasons may contain
+    parentheses, so callers pass ``client.last_setup_refusal_reason``
+    rather than parsing display strings)."""
+    return str(reason or "").strip() in TRANSIENT_PRECONFIRM_REASONS
 
 
 def _is_ge_open(result) -> bool:
@@ -6131,10 +6175,46 @@ class Supervisor:
             margin_mode = "awake"
         try:
             if margin_mode == "awake":
-                fm_ah = self._fresh_five_min_avg_high(iid)
-                if fm_ah is None or int(fm_ah) <= 0:
-                    return False, None, "no fresh 5m avg_high"
-                raw = max(1, min(planned, int(fm_ah)))
+                # Shared sell evidence with strategy.rank (tier 1 newest
+                # 5m bucket; tier 2 prior bucket + fresh latest high).
+                # An ordinary fetch failure -> evidence missing -> refuse;
+                # PanicHalt always propagates.
+                try:
+                    _fm_map = self.prices.five_min()
+                except PanicHalt:
+                    raise
+                except Exception:
+                    _fm_map = None
+                # Tier 1 first (no bucket fetch): five_min_buckets() can
+                # make extra HTTP requests, so only fetch buckets/latest
+                # for the prior-bucket tier when tier 1 gives no cap.
+                # The full evaluation below is identical to evaluating
+                # with buckets eagerly.
+                _ev = buy_sell_evidence(
+                    iid, _fm_map, None, None, self.cfg, int(time.time()))
+                if _ev.cap is None:
+                    _buckets = None
+                    _buckets_fn = getattr(self.prices, "five_min_buckets", None)
+                    if callable(_buckets_fn):
+                        try:
+                            _buckets = _buckets_fn()
+                        except PanicHalt:
+                            raise
+                        except Exception:
+                            _buckets = None
+                    try:
+                        _latest_row = self._latest_for(iid)
+                    except PanicHalt:
+                        raise
+                    except Exception:
+                        _latest_row = None
+                    _ev = buy_sell_evidence(
+                        iid, _fm_map, _buckets, _latest_row, self.cfg,
+                        int(time.time()))
+                if _ev.cap is None or int(_ev.cap) <= 0:
+                    return False, None, (
+                        f"no fresh 5m avg_high ({_ev.reason})")
+                raw = max(1, min(planned, int(_ev.cap)))
             else:
                 fresh = self._fresh_sell_price(iid, cost_unit=buy)
                 if fresh is None or int(fresh) <= 0:
@@ -6154,8 +6234,85 @@ class Supervisor:
                         f"sell @{sell:,} nets {margin:,}/u < required "
                         f"{required:,} (buy @{buy:,}, planned @{planned:,})")
             return True, sell, "ok"
+        except PanicHalt:
+            raise
         except Exception as e:
             return False, None, f"thesis recheck error: {e}"
+
+    def _evaluate_buy_thesis(self, item_id, price, qty, planned_sell,
+                             expected_eta_h=None, mode=None):
+        """One buy-thesis evaluation shared by the pre-Confirm hook and
+        the pre-click placement checks (so they agree by construction):
+        sell recheck + min cycle profit + min order value + (only when a
+        valid expected ETA is supplied) the mode's gp/slot-hour floor.
+
+        Returns ``(ok, adj_sell, code, details)`` where ``code`` is a
+        stable paren-free string: ``ok``, ``thesis:no_sell_evidence``,
+        ``thesis:margin``, ``thesis:cycle_profit``,
+        ``thesis:order_value`` or ``thesis:slot_hour_rate``.
+        PanicHalt always propagates."""
+        details: dict = {}
+        try:
+            iid = int(item_id)
+            buy = int(price)
+            n = int(qty)
+        except (TypeError, ValueError):
+            return False, None, "thesis:error", details
+        if iid <= 0 or buy <= 0 or n <= 0:
+            return False, None, "thesis:error", details
+        ok_t, adj_sell, why_t = self._buy_sell_thesis_recheck(
+            iid, buy, planned_sell)
+        details["why"] = str(why_t)
+        if not ok_t or adj_sell is None:
+            return False, None, _thesis_code_for_why(why_t), details
+        adj_sell = int(adj_sell)
+        margin_u = int(_econ_net(iid, adj_sell)) - buy
+        cycle_profit = n * margin_u
+        order_value = n * buy
+        details.update(adj_sell=adj_sell, margin_unit=margin_u,
+                       cycle_profit=cycle_profit, order_value_gp=order_value)
+        min_cycle = int(self._min_cycle_profit())
+        details["min_cycle_profit"] = min_cycle
+        if cycle_profit < min_cycle:
+            return False, adj_sell, "thesis:cycle_profit", details
+        min_ov = int(getattr(self.cfg, "min_order_value_gp", 0) or 0)
+        details["min_order_value_gp"] = min_ov
+        if order_value < min_ov:
+            return False, adj_sell, "thesis:order_value", details
+        eta = expected_eta_h
+        if isinstance(eta, (int, float)) and not isinstance(eta, bool) \
+                and eta > 0:
+            rate = cycle_profit / float(eta)
+            eff_mode = mode
+            if eff_mode is None:
+                eff_mode = getattr(self, "mode", "awake")
+            try:
+                eff_mode = normalize_mode(eff_mode)
+            except Exception:
+                eff_mode = "awake"
+            min_rate = float(slot_hour_floor_gp(self.cfg, eff_mode))
+            details.update(expected_eta_h=eta, rate=round(rate, 2),
+                           min_rate=min_rate, mode=eff_mode)
+            if min_rate > 0 and rate < min_rate:
+                return False, adj_sell, "thesis:slot_hour_rate", details
+        return True, adj_sell, "ok", details
+
+    def _audit_buy_precheck_refused(self, item_id, price, qty, code, details=None):
+        """One ``buy_precheck_refused`` audit event for a pre-click
+        thesis drop (shared by _place_buys, the patient loop and the
+        replacement path so the reason is never lost in drop counts)."""
+        details = details or {}
+        kw: dict = {
+            "item_id": _int_or_none(item_id),
+            "price": _int_or_none(price),
+            "qty": _int_or_none(qty),
+            "code": str(code),
+            "why": str(details.get("why") or ""),
+        }
+        for _k in ("cycle_profit", "rate", "min_rate"):
+            if _k in details:
+                kw[_k] = details[_k]
+        self._audit_event("buy_precheck_refused", **kw)
 
     def _patient_sell_refresh_target(self, offer) -> int | None:
         """Fresh patient-sell refresh target S, or None to leave the
@@ -7762,7 +7919,11 @@ class Supervisor:
                         return (False, reason)
                 elif prev_result is False:
                     return (False, "previous before_buy_confirm hook refused")
-            return self._before_buy_confirm(*args, **kwargs)
+            _ok = self._before_buy_confirm(*args, **kwargs)
+            if _ok is True or _ok:
+                return True
+            _code = getattr(self, "_last_buy_confirm_refusal", None)
+            return (False, str(_code) if _code else "before_buy_confirm refused")
 
         self._hook_previous = previous
         self._hook_wrapper = _wrapper
@@ -7780,7 +7941,11 @@ class Supervisor:
         """Pre-Confirm gate: fresh trusted Bridge state, fresh coins
         minus buffer, buy limit incl. reservations, mode exposure and
         per-item caps, trusted-empty slot, no active/held/cooldown
-        duplicate.  GEClient's own built-in check still runs."""
+        duplicate.  GEClient's own built-in check still runs.  Always
+        returns a plain bool; on refusal ``_last_buy_confirm_refusal``
+        holds a stable paren-free reason code for the hook wrapper."""
+        self._last_buy_confirm_refusal = None
+
         def _pick(*names):
             for n in names:
                 if kwargs.get(n) is not None:
@@ -7824,42 +7989,58 @@ class Supervisor:
                 _pctx_horizon = str(_pctx.get("horizon") or "").strip().lower()
                 _sleep_buy = (_pctx_mode in ("sleep", "overnight", "night")
                               or _pctx_horizon in ("sleep", "overnight", "night"))
+
+        def _refuse(code, **detail):
+            self._last_buy_confirm_refusal = str(code)
+            try:
+                self._audit_event(
+                    "buy_confirm_refused", item_id=item_id, price=price,
+                    qty=qty, code=str(code), **detail)
+            except PanicHalt:
+                raise
+            except Exception:
+                pass
+            return False
+
         self._sync_health_baseline_to_client()
         if not isinstance(state, dict):
-            return False
+            return _refuse("bridge_state_missing")
         if self._trust_errors(state):
-            return False
+            return _refuse("bridge_untrusted")
         coins = self._coins_from_state(state)
         if coins is None or qty is None or price is None or qty <= 0 or price <= 0:
-            return False
+            return _refuse("bad_order_values")
         # Inventory free-slot reserve: never confirm a new buy that could
         # consume a reserved slot (fail closed if state can't be evaluated).
         try:
             if self._inventory_reserve_status(state)[0]:
-                return False
+                return _refuse("inventory_reserve")
+        except PanicHalt:
+            raise
         except Exception:
-            return False
+            return _refuse("inventory_reserve")
         if self._pending_sell_returns():
-            return False
+            return _refuse("pending_sell_returns")
         _cap_paused, _held_basis, _held_stacks = self._held_inventory_cap_status(
             state, update=False)
-        if getattr(self, "_accounting_incomplete", False) \
-                or (not _sleep_buy and _cap_paused):
-            return False
+        if getattr(self, "_accounting_incomplete", False):
+            return _refuse("accounting_incomplete")
+        if not _sleep_buy and _cap_paused:
+            return _refuse("held_cap")
         equity, committed, _ = self._equity_and_committed(state)
         if getattr(self, "_accounting_incomplete", False):
-            return False
+            return _refuse("accounting_incomplete")
         if equity <= 0:
             equity = float(coins) + committed
         total = qty * price
         if total > coins - self._buffer_for(equity):
-            return False
+            return _refuse("cash_buffer")
         if not _sleep_buy:
             # Awake held-inventory basis cap / headroom (sleep buys are
             # intentionally exempt, matching the sleep cycle placement path).
             _basis_cap = int(getattr(self.cfg, "max_held_inventory_basis_gp", 0) or 0)
             if _basis_cap > 0 and float(_held_basis) + total > float(_basis_cap):
-                return False
+                return _refuse("held_basis_headroom")
         if _sleep_buy:
             try:
                 frac = float(getattr(self.cfg, "exposure_frac_sleep", 0.40) or 0.40)
@@ -7868,7 +8049,7 @@ class Supervisor:
         else:
             frac = self._exposure_frac()
         if committed + total > frac * equity:
-            return False
+            return _refuse("exposure")
         _cap_gp = (float(self._sleep_per_item_cap_gp()) if _sleep_buy
                    else float(getattr(self.cfg, "per_item_cap_gp", 1_000_000) or 1_000_000))
         per_item = min(float(getattr(self.cfg, "per_item_cap_frac_effective", 0.25)) * equity,
@@ -7877,7 +8058,7 @@ class Supervisor:
                 float(getattr(self.cfg, "per_item_cap_frac", 0.25) or 0.25) * equity,
                 _cap_gp)
         if total > per_item:
-            return False
+            return _refuse("per_item_cap")
         if item_id is not None:
             try:
                 _map = getattr(self, "_mapping", None)
@@ -7886,44 +8067,50 @@ class Supervisor:
                 _ment = _map.get(int(item_id)) or _map.get(str(int(item_id))) \
                     if isinstance(_map, dict) else None
                 if _ment is None:
-                    return False
+                    return _refuse("not_in_mapping")
                 if bool(getattr(self.cfg, "f2p_only", True)):
                     if isinstance(_ment, dict):
                         # Explicit F2P required on production paths: a
                         # shim missing 'members' fails closed.
                         if _ment.get("members") is not False:
-                            return False
+                            return _refuse("not_f2p")
                     elif getattr(_ment, "members", None) is not False:
-                        return False
+                        return _refuse("not_f2p")
                 from .markets import NON_FLIP_ITEM_IDS
                 if int(item_id) in NON_FLIP_ITEM_IDS:
-                    return False
+                    return _refuse("non_flip_item")
+            except PanicHalt:
+                raise
             except Exception:
-                return False
+                return _refuse("not_in_mapping")
             try:
                 if int(item_id) in self._inventory_stack_item_ids(state):
-                    return False
+                    return _refuse("already_in_inventory")
+            except PanicHalt:
+                raise
             except Exception:
-                return False
+                return _refuse("already_in_inventory")
             limit = self._mapping_limit(item_id)
             if limit is not None:
                 try:
                     rem = self._remaining_buy_limit(item_id, limit)
+                except PanicHalt:
+                    raise
                 except Exception:
-                    return False
+                    return _refuse("buy_limit")
                 if _sleep_buy:
                     rem = self._sleep_limit_capacity(rem, limit)
                 if int(rem) < qty:
-                    return False
+                    return _refuse("buy_limit")
             offers = self._offers(state)
             for o in offers:
                 if self._offer_kind(o) != "empty" and _int_or_none(o.get("itemId")) == item_id:
-                    return False
+                    return _refuse("duplicate_offer")
             if item_id in self._cooldown_item_ids():
-                return False
+                return _refuse("item_cooldown")
             for lot in self._held_lots():
                 if _int_or_none(lot.get("item_id")) == item_id:
-                    return False
+                    return _refuse("held_lot")
             _pending = getattr(self, "_pending_buy_thesis", None)
             _ctx = getattr(self, "_pending_buy_context", None)
             _horizon = str((_ctx or {}).get("horizon") or "").strip().lower() \
@@ -7939,41 +8126,34 @@ class Supervisor:
                         or _int_or_none(_pending[1]) != price:
                     self._audit_event("buy_confirm_thesis_missing",
                                       item_id=item_id, price=price, qty=qty)
-                    return False
+                    return _refuse("thesis_missing")
                 if _pending[2] is None:
                     if not _is_probe:
-                        return False
+                        return _refuse("thesis_missing")
                 else:
-                    _ok_t, _adj_sell, _why_t = self._buy_sell_thesis_recheck(
-                        item_id, price, _pending[2])
-                    if not _ok_t or _adj_sell is None:
-                        self._audit_event("buy_confirm_thesis_refused",
-                                          item_id=item_id, price=price,
-                                          qty=qty, why=str(_why_t))
-                        return False
-                    _margin_adj = _econ_net(item_id, int(_adj_sell)) - int(price)
-                    _cycle_profit = int(qty) * int(_margin_adj)
-                    _ov = int(qty) * int(price)
-                    if _cycle_profit < int(self._min_cycle_profit()):
+                    _eta = (_ctx or {}).get("expected_eta_h")
+                    _eff_mode = ("sleep" if _sleep_buy
+                                 else (_mode_norm or getattr(self, "mode", "awake")))
+                    _ok_t, _adj_sell, _code_t, _det_t = self._evaluate_buy_thesis(
+                        item_id, price, qty, _pending[2],
+                        expected_eta_h=_eta, mode=_eff_mode)
+                    if not _ok_t:
+                        _audit_kw = {"why": str(_det_t.get("why") or _code_t)}
+                        if _adj_sell is not None:
+                            _audit_kw["adj_sell"] = int(_adj_sell)
+                        if "cycle_profit" in _det_t:
+                            _audit_kw["cycle_profit"] = _det_t["cycle_profit"]
+                            _audit_kw["floor"] = _det_t.get("min_cycle_profit")
+                        if "rate" in _det_t:
+                            _audit_kw["rate"] = _det_t["rate"]
+                            _audit_kw["min_rate"] = _det_t.get("min_rate")
                         self._audit_event(
                             "buy_confirm_thesis_refused", item_id=item_id,
-                            price=price, qty=qty, adj_sell=int(_adj_sell),
-                            cycle_profit=_cycle_profit, floor=self._min_cycle_profit())
-                        return False
-                    if _ov < int(getattr(self.cfg, "min_order_value_gp", 0) or 0):
-                        return False
-                    _eta = (_ctx or {}).get("expected_eta_h")
-                    if isinstance(_eta, (int, float)) and not isinstance(_eta, bool) \
-                            and _eta > 0:
-                        _rate = _cycle_profit / float(_eta)
-                        _min_rate = float(getattr(
-                            self.cfg, "min_profit_per_slot_hour_gp", 0.0) or 0.0)
-                        if _min_rate > 0 and _rate < _min_rate:
-                            self._audit_event(
-                                "buy_confirm_thesis_refused", item_id=item_id,
-                                price=price, qty=qty, adj_sell=int(_adj_sell),
-                                rate=round(_rate, 2), min_rate=_min_rate)
-                            return False
+                            price=price, qty=qty, **_audit_kw)
+                        return _refuse(str(_code_t), why=str(_det_t.get("why") or ""))
+                    _margin_adj = _det_t["margin_unit"]
+                    _cycle_profit = _det_t["cycle_profit"]
+                    _ov = _det_t["order_value_gp"]
                     try:
                         self._last_confirm_thesis = {
                             "item_id": item_id,
@@ -7991,6 +8171,8 @@ class Supervisor:
                             price=price, qty=qty, adj_sell=int(_adj_sell),
                             cycle_profit=_cycle_profit,
                             expected_eta_h=_eta)
+                    except PanicHalt:
+                        raise
                     except Exception:
                         pass
             elif _pending and _pending[2] is not None \
@@ -8000,16 +8182,17 @@ class Supervisor:
                 _ok_t, _adj_sell, _why_t = self._buy_sell_thesis_recheck(
                     item_id, price, _pending[2])
                 if not _ok_t:
-                    return False
+                    return _refuse(_thesis_code_for_why(_why_t),
+                                   why=str(_why_t))
         if slot is not None and slot in USABLE_SLOTS:
             offer = self._offers(state)[slot]
             if not self._slot_trusted_empty(state, slot, offer):
-                return False
+                return _refuse("slot_not_empty")
             # Race guard: slot was trusted-empty when picked, but a
             # post-Confirm-uncertain latch now forbids this slot.
             self._refresh_uncertain_markers(state)
             if self._slot_uncertain(slot):
-                return False
+                return _refuse("slot_uncertain")
         return True
 
     # -- collection actions ------------------------------------------------------------------
@@ -9413,16 +9596,16 @@ class Supervisor:
         qty = human_buy_qty(qty)
         if qty <= 0 or qty * int(price) < int(self.cfg.min_order_value_gp):
             return False, "fresh coins/limit/exposure cannot fund replacement at floor"
-        _ok_rep, _adj_rep_sell, _why_rep = self._buy_sell_thesis_recheck(
-            item_id, int(price), planned_sell)
+        # Same shared thesis evaluation as the Confirm hook (no ETA is
+        # passed for replacements, so no slot-hour rate check - exactly
+        # as the hook sees it via _place_buy_verified).
+        _ok_rep, _adj_rep_sell, _code_rep, _det_rep = self._evaluate_buy_thesis(
+            item_id, int(price), int(qty), planned_sell)
         if not _ok_rep or _adj_rep_sell is None:
-            return False, f"replacement sell thesis failed: {_why_rep}"
+            self._audit_buy_precheck_refused(
+                item_id, int(price), int(qty), _code_rep, _det_rep)
+            return False, f"replacement sell thesis failed: {_code_rep}: {_det_rep.get('why', '')}"
         planned_sell = _adj_rep_sell
-        _rep_margin_u = _econ_net(item_id, int(planned_sell)) - int(price)
-        if int(qty) * int(_rep_margin_u) < int(self._min_cycle_profit()):
-            return False, "replacement cycle profit below floor at adjusted ask"
-        if int(qty) * int(price) < int(self.cfg.min_order_value_gp):
-            return False, "replacement order value below floor"
         self._install_buy_hook()
         ok, _offer, reason = self._place_buy_verified(
             slot, item_id, item_name, qty, int(price),
@@ -9554,12 +9737,15 @@ class Supervisor:
             placed_this_slot = False
             drop_counts: dict[str, int] = {}
             first_sizing_drop = ""
+            first_sell_thesis_drop = ""
 
             def _drop(key, detail=""):
-                nonlocal first_sizing_drop
+                nonlocal first_sizing_drop, first_sell_thesis_drop
                 drop_counts[key] = drop_counts.get(key, 0) + 1
                 if key == "sizing_floor" and not first_sizing_drop:
                     first_sizing_drop = detail
+                if key == "sell_thesis" and not first_sell_thesis_drop:
+                    first_sell_thesis_drop = detail
 
             while not placed_this_slot:
                 if self._operator_stop_requested():
@@ -9587,6 +9773,8 @@ class Supervisor:
                            f"(pool={len(candidates)}, drops={drops_txt}")
                     if first_sizing_drop:
                         msg += f"; first_sizing_drop=[{first_sizing_drop}]"
+                    if first_sell_thesis_drop:
+                        msg += f"; first_sell_thesis_drop=[{first_sell_thesis_drop}]"
                     msg += ")"
                     actions.append(msg)
                     break
@@ -9706,6 +9894,9 @@ class Supervisor:
                     ok_thesis, adj_sell, why_thesis = self._buy_sell_thesis_recheck(
                         iid, buy, sell)
                     if not ok_thesis:
+                        self._audit_buy_precheck_refused(
+                            iid, buy, None, _thesis_code_for_why(why_thesis),
+                            {"why": str(why_thesis)})
                         _drop("sell_thesis", f"{name}: {why_thesis}")
                         continue
                     sell = adj_sell
@@ -9766,6 +9957,23 @@ class Supervisor:
                     _drop("held_inv_headroom",
                           f"{name}: cost={qty*buy} > headroom {_remaining_budget}")
                     continue
+                # Pre-click thesis gate (same shared evaluation as the
+                # Confirm hook): an economic refusal drops the candidate
+                # here with zero UI clicks instead of at Confirm.
+                if getattr(cand, "ref_low", None) is not None \
+                        and getattr(cand, "ref_high", None) is not None:
+                    _ok_pre, _adj_pre, _code_pre, _det_pre = \
+                        self._evaluate_buy_thesis(
+                            iid, buy, qty, sell,
+                            expected_eta_h=getattr(cand, "cycle_eta_h", None))
+                    if not _ok_pre or _adj_pre is None:
+                        self._audit_buy_precheck_refused(
+                            iid, buy, qty, _code_pre, _det_pre)
+                        _drop("sell_thesis",
+                              f"{name}: {_code_pre}: {_det_pre.get('why', '')}")
+                        continue
+                    sell = int(_adj_pre)
+                    margin = _econ_net(iid, sell) - buy
                 self._install_buy_hook()
                 _pb_kw = _filtered_kwargs(self._place_buy_verified, {
                     "ref_vb": _int_or_none(getattr(cand, "low_vol_h", None)),
@@ -9811,7 +10019,29 @@ class Supervisor:
                         break
                     if not str(why).startswith("preconfirm_skip"):
                         break
+                    _ref_reason = getattr(
+                        self.client, "last_setup_refusal_reason", None)
+                    if not _ref_reason:
+                        _ref_reason = str(why)
+                        if "(" in _ref_reason and _ref_reason.endswith(")"):
+                            _ref_reason = _ref_reason[_ref_reason.find("(") + 1:-1]
+                    if not _is_transient_preconfirm_refusal(_ref_reason):
+                        break  # economic/state refusal: one attempt only
                     if _try < same_item_attempt_cap:
+                        if buy_attempts >= global_attempt_cap \
+                                or slot_attempts >= per_slot_attempt_cap:
+                            break
+                        try:
+                            _ensured = bool(self._ensure_open())
+                        except PanicHalt:
+                            raise
+                        except Exception:
+                            _ensured = False
+                        if not _ensured:
+                            actions.append(
+                                f"slot {slot}: GE not open before retrying "
+                                f"{name} ({why}) - stopping placements")
+                            return actions
                         actions.append(
                             f"slot {slot}: candidate {name} pre-confirm refusal ({why}) - "
                             f"retrying same item ({_try + 1}/{same_item_attempt_cap})")
@@ -10234,6 +10464,18 @@ class Supervisor:
                                         remaining_budget)
                 if qty <= 0:
                     continue
+                # Pre-click thesis gate, identical to the hook for
+                # patient orders (no expected ETA -> no rate check).
+                _ok_pp, _adj_pp, _code_pp, _det_pp = self._evaluate_buy_thesis(
+                    iid, cand["buy"], qty, cand["sell"])
+                if not _ok_pp or _adj_pp is None:
+                    self._audit_buy_precheck_refused(
+                        iid, cand["buy"], qty, _code_pp, _det_pp)
+                    actions.append(
+                        f"slot {slot}: patient candidate {cand['name']} "
+                        f"dropped pre-click ({_code_pp}: {_det_pp.get('why', '')})")
+                    continue
+                cand = dict(cand, sell=int(_adj_pp))
                 self._install_buy_hook()
                 ok, _boffer, why = False, None, ""
                 for _ptry in range(1, 4):
@@ -10251,7 +10493,28 @@ class Supervisor:
                         break
                     if not str(why).startswith("preconfirm_skip"):
                         break
+                    _ref_reason = getattr(
+                        self.client, "last_setup_refusal_reason", None)
+                    if not _ref_reason:
+                        _ref_reason = str(why)
+                        if "(" in _ref_reason and _ref_reason.endswith(")"):
+                            _ref_reason = _ref_reason[_ref_reason.find("(") + 1:-1]
+                    if not _is_transient_preconfirm_refusal(_ref_reason):
+                        break  # economic/state refusal: one attempt only
                     if _ptry < 3:
+                        if attempts >= 9:
+                            break
+                        try:
+                            _ensured = bool(self._ensure_open())
+                        except PanicHalt:
+                            raise
+                        except Exception:
+                            _ensured = False
+                        if not _ensured:
+                            actions.append(
+                                f"slot {slot}: GE not open before retrying "
+                                f"patient candidate {cand['name']} ({why}) - stopping placements")
+                            return actions
                         actions.append(
                             f"slot {slot}: patient candidate {cand['name']} pre-confirm "
                             f"refusal ({why}) - retrying same item ({_ptry + 1}/3)")

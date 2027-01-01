@@ -5,19 +5,21 @@ import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import cv2  # noqa: E402
 
+import flipper.ge as ge_mod  # noqa: E402
 from flipper.config import Config  # noqa: E402
 from flipper.ge import (  # noqa: E402
     GEClient, LOGIN_PLAY_BTN, State,
 )
 from flipper.vision import Vision  # noqa: E402
 from flipper import world_switcher as ws  # noqa: E402
-from test_relogin_flow import make_relogin_client  # noqa: E402
+from test_relogin_flow import FakeClock, make_relogin_client  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
 TEMPLATES = REPO / "flipper" / "templates"
@@ -158,6 +160,58 @@ class DefaultWorldReloginTests(unittest.TestCase):
             (1312, 69),               # Confirm
             LOGIN_PLAY_BTN,           # Play Now
         ])
+
+    def test_world_box_click_does_not_click_play_during_selector_transition(self):
+        """Regression: a stale login frame (OCR reads target world) right
+        after clicking the world box must not trigger a Play Now click
+        while the selector is still opening; that click lands on a world
+        row (e.g. 334) and switches to the wrong world."""
+        clock = FakeClock()
+        confirm = _match((1312, 69))
+        seq = [
+            (State.LOGIN_PLAY, None, {}),       # unreadable world -> click box
+            (State.LOGIN_PLAY, None, {}),       # stale login frame (OCR=418)
+            (State.WORLD_SWITCHER, None, {"world_confirm": confirm}),
+            (State.WORLD_SWITCHER, None, {"world_confirm": confirm}),
+            (State.WORLD_SWITCHER, None, {"world_confirm": confirm}),
+            (State.LOGIN_PLAY, None, {}),       # row click closed selector
+            (State.UNKNOWN, None, {}),
+            (State.UNKNOWN, None, {}),
+            (State.UNKNOWN, None, {}),
+        ]
+        rows_seq = [
+            _page(301),  # page 1 -> next
+            _page(344),  # page 2 -> next
+            _page(386, override={(1, 9): 418}),  # page 3 target row
+        ]
+        world_reads = iter([None, 418, 418, 418])
+
+        def fake_sleep(seconds):
+            clock.advance(seconds)
+
+        client, clicks = make_relogin_client(iter(seq).__next__,
+                                             sleep=fake_sleep)
+        client.cfg = SimpleNamespace(
+            game_mode="main", default_world=418,
+            templates_dir=str(TEMPLATES))
+        rows_iter = iter(rows_seq)
+        client._switcher_read_rows = lambda frame, cc: next(rows_iter)
+        client._switcher_next_page_center = lambda frame: (943, 879)
+        client._read_login_world = lambda frame: next(world_reads, 418)
+        client._login_world_box_center = lambda frame: (166, 876)
+        with mock.patch.object(ge_mod.time, "monotonic", clock.monotonic):
+            self.assertTrue(client.relogin(timeout_s=45.0))
+        self.assertEqual(clicks, [
+            (166, 876),       # open world selector
+            (943, 879),       # page 1 -> 2
+            (943, 879),       # page 2 -> 3
+            (724, 449),       # target world 418 row (closes selector)
+            LOGIN_PLAY_BTN,   # Play Now only after selector settled
+        ])
+        # The stale login frame must not have produced a Play Now click in
+        # the middle of the page scan (it was at the selector-transition
+        # point, which in the live incident selected world 334).
+        self.assertEqual(clicks.count(LOGIN_PLAY_BTN), 1)
 
     def test_already_on_418_skips_selector(self):
         seq = [

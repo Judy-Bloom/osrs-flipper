@@ -227,3 +227,15 @@ Prerequisites and behavior, in strict order:
 - [ ] Disk space for logs/frames (retention caps are configured).
 - [ ] You have reviewed the current breakers (`stats`) and know
       `trade --reset-breakers` / `clear-panic` are manual-only.
+
+## Future / noted only (NOT implemented): layout- and resolution-agnostic bot
+
+As of 2026-12-31: **do not** shrink the Xvfb/X11 virtual display, change the
+RuneLite window size, or alter UI scaling yet. The current vision, OCR crops,
+template-matching ROIs, and click geometry (login/world box, world switcher,
+GE flows, PIN pad, offer views, chatbox, and dashboard coordinates) are
+calibrated to the 1435x949 RuneLite window / 1407x934 client content. Changing
+the resolution or layout breaks those functions. Future work should make all
+of them **scaling/layout-agnostic**—derive click points and ROI anchors from
+detected UI anchors and a measured scale rather than fixed pixel coordinates—
+before supporting smaller virtual displays. This has not been implemented.

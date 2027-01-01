@@ -1176,7 +1176,10 @@ class BuySellFlowTests(GeSafetyBase):
         self.assertNotIn(CONFIRM_BTN, client.input.clicks)
         for idx in range(6):
             self.assertNotIn(client.search_result_cell(idx), client.input.clicks)
-        self.assertGreaterEqual(client.input.escapes, 1)
+        # Search recovery now clicks BACK (never Escape, which closed
+        # the whole GE in logged live cases).
+        self.assertEqual(client.input.escapes, 0)
+        self.assertIn(BACK_BTN, client.input.clicks)
 
     def test_sell_direct_live_refused_before_clicks(self):
         client = self.make_client(live=True)

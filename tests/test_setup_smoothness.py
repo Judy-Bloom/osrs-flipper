@@ -282,8 +282,10 @@ class BuyRetryIntegrationTests(Base):
         return client, set_calls
 
     def test_first_mismatch_retried_in_place_then_confirms(self):
+        # Settle-before-retype (2026-12-31): initial verify + 3 settle
+        # re-verifies fail, then the in-place retype verify passes.
         client, set_calls = self._buy_client(
-            [(False, "price digit mismatch (561)"), (True, "ok")])
+            [(False, "price digit mismatch (561)")] * 4 + [(True, "ok")])
         result = client.setup_buy_offer(
             "Bones", 10, 548, slot_index=0, confirm=True,
             item_id=ITEM, icon_file="Bones.png")
@@ -296,8 +298,10 @@ class BuyRetryIntegrationTests(Base):
         self.assertEqual(client.last_confirmed_offer_slot, 0)
 
     def test_persistent_mismatch_fails_closed_bounded(self):
+        # Initial + 3 settle verifies, then post-retype verify + its
+        # 3 settle verifies all fail (settle runs after the retype too).
         client, set_calls = self._buy_client(
-            [(False, "mismatch"), (False, "mismatch")])
+            [(False, "mismatch")] * 8)
         result = client.setup_buy_offer(
             "Bones", 10, 548, slot_index=0, confirm=True,
             item_id=ITEM, icon_file="Bones.png")
@@ -317,7 +321,7 @@ class SellRetryIntegrationTests(Base):
         set_calls = []
         client._set_qty_price = lambda q, p: set_calls.append((q, p)) or True
         client.verify_setup_icon = lambda f, i: (True, "ok")
-        seq = [(False, "price mismatch"), (True, "ok")]
+        seq = [(False, "price mismatch")] * 4 + [(True, "ok")]
         client.verify_setup_entry = lambda f, q, p, **kw: seq.pop(0)
         client.verify_setup_total = lambda f, q, p, side="sell", item_id=None: (True, "ok")
         client._price_prompt_visible = lambda f: True

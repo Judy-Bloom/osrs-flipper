@@ -296,7 +296,7 @@ class WineSellAllLiveTests(unittest.TestCase):
     def test_entry_retry_also_types_explicit_qty(self):
         with tempfile.TemporaryDirectory() as td:
             client, clicks, set_qty, retries = self._sell_client(
-                Path(td), entry_seq=[(False, "mismatch"), (True, "ok")])
+                Path(td), entry_seq=[(False, "mismatch")] * 4 + [(True, "ok")])
             result = self._call(client)
             self.assertIs(result, State.GE_OPEN)
             self.assertEqual(retries, [(1696, 1223)])

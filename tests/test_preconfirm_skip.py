@@ -307,7 +307,7 @@ class ConfirmAttemptedAttributeTests(GeBase):
         return client
 
     def test_clean_entry_refusal_never_attempts_confirm(self):
-        client = self._buy_client([(False, "mismatch"), (False, "mismatch")])
+        client = self._buy_client([(False, "mismatch")] * 8)
         client.last_confirm_attempted = True  # stale from a previous setup
         result = client.setup_buy_offer(
             "Bones", 10, 548, slot_index=0, confirm=True,

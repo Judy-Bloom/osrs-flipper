@@ -44,7 +44,8 @@ from .prices import ItemMapping, Latest, FiveMin
 from .seasonality import bucket_spike_sides, fills_quantile
 
 __all__ = ["Candidate", "rank", "quote", "side_is_fresh", "fresh_side_price",
-           "human_buy_qty"]
+           "human_buy_qty", "BuySellEvidence", "buy_sell_evidence",
+           "slot_hour_floor_gp"]
 
 
 def human_buy_qty(qty: int) -> int:
@@ -403,6 +404,171 @@ def _bucket_field(bucket, *names, default=None):
     return default
 
 
+def slot_hour_floor_gp(cfg, mode="awake") -> float:
+    """Absolute gp/slot-hour floor for ``mode`` (shared by ``rank`` and
+    the supervisor pre-Confirm thesis evaluation so both apply the exact
+    same floor): sleep falls back to the awake floor when its own field
+    is unset, AFK defaults to 1500, awake defaults to 0/unset."""
+    m = _norm_mode(mode)
+    if m == "sleep":
+        _sleep_floor = _cfg_get(
+            cfg, "min_profit_per_slot_hour_sleep_gp", default=None)
+        return float(
+            _sleep_floor if _sleep_floor is not None
+            else (_cfg_get(cfg, "min_profit_per_slot_hour_gp", default=0) or 0))
+    if m == "afk":
+        return float(_cfg_get(
+            cfg, "min_profit_per_slot_hour_afk_gp", default=1500.0) or 0)
+    return float(_cfg_get(cfg, "min_profit_per_slot_hour_gp", default=0) or 0)
+
+
+@dataclass(frozen=True)
+class BuySellEvidence:
+    """Sell-price cap evidence for an awake buy (see buy_sell_evidence)."""
+    cap: int | None = None
+    source: str | None = None  # "5m" | "5m_prior" | None
+    age_s: float | None = None
+    reason: str = "no_5m_avg_high"
+
+
+def _evidence_num(value):
+    """Finite float for a real numeric value, else None (bools, None,
+    non-numeric strings and non-finite values all fail closed)."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _evidence_row(container, item_id):
+    """Bucket row for ``item_id`` from a mapping, or the row itself."""
+    if container is None:
+        return None
+    if isinstance(container, dict):
+        row = container.get(item_id)
+        if row is None and item_id is not None:
+            row = container.get(str(item_id))
+        return row
+    return container
+
+
+def _evidence_bucket_values(row):
+    """(avg_high, timestamp) floats or (None, None). Never raises."""
+    if row is None:
+        return None, None
+    if isinstance(row, dict):
+        ah = row.get("avg_high", row.get("avgHighPrice", row.get("avg_high_price")))
+        ts = row.get("timestamp", row.get("ts"))
+    else:
+        ah = _bucket_field(row, "avg_high", "avgHighPrice", "avg_high_price")
+        ts = _bucket_field(row, "timestamp", "ts")
+    return _evidence_num(ah), _evidence_num(ts)
+
+
+def buy_sell_evidence(item_id, five_min, five_buckets, latest_row, cfg, now) -> BuySellEvidence:
+    """Shared awake sell-evidence cap for ranking and the supervisor
+    pre-Confirm recheck (one definition, so both agree).
+
+    Tier 1 ("5m"): the newest bucket has avg_high > 0 and
+    ``0 <= age <= entry_five_min_max_age_s`` (age from bucket start);
+    cap = int(avg_high).
+    Tier 2 ("5m_prior"): otherwise the newest of the first 3 buckets in
+    ``five_buckets`` (newest-first) with avg_high > 0 and age within
+    ``entry_five_min_fallback_max_age_s`` (default 1200; 0 disables),
+    additionally requiring a fresh latest high print (high > 0, age
+    within ``placement_max_age_h`` hours); cap = min(int(prior
+    avg_high), latest high).  There is deliberately no latest-only or
+    hourly-only tier.  When ``five_buckets`` is None only tier 1
+    applies (legacy callers unchanged).  Malformed/future/None/bool/
+    non-numeric/non-positive inputs fail closed and never raise.
+    """
+    try:
+        now_f = _evidence_num(now)
+        if now_f is None:
+            now_f = float(int(time.time()))
+        iid = None if isinstance(item_id, bool) else _evidence_num(item_id)
+        iid = int(iid) if iid is not None else None
+        if iid is None:
+            return BuySellEvidence(reason="no_5m_avg_high")
+        max_age_1 = _evidence_num(_cfg_get(
+            cfg, "entry_five_min_max_age_s", default=900))
+        if max_age_1 is None or max_age_1 <= 0:
+            max_age_1 = 900.0
+
+        def _age(ts):
+            return None if ts is None else now_f - ts
+
+        # Tier 1: newest bucket.
+        tier1_reason = "no_5m_avg_high"
+        tier1_age = None
+        ah, ts = _evidence_bucket_values(_evidence_row(five_min, iid))
+        if ah is not None and ah > 0:
+            tier1_age = _age(ts)
+            if tier1_age is not None and 0 <= tier1_age <= max_age_1:
+                cap = int(ah)
+                if cap > 0:
+                    return BuySellEvidence(cap=cap, source="5m",
+                                           age_s=float(tier1_age), reason="ok")
+            tier1_reason = "stale_5m_avg_high"
+        if five_buckets is None:
+            return BuySellEvidence(source=None, age_s=tier1_age,
+                                   reason=tier1_reason)
+        # Tier 2: prior bucket + fresh latest high print.
+        fallback_max = _evidence_num(_cfg_get(
+            cfg, "entry_five_min_fallback_max_age_s", default=1200))
+        if fallback_max is None or fallback_max < 0:
+            fallback_max = 0.0
+        if fallback_max == 0:
+            return BuySellEvidence(source=None, age_s=tier1_age,
+                                   reason="fallback_disabled")
+        try:
+            buckets = list(five_buckets)[:3]
+        except TypeError:
+            buckets = []
+        prior_ah = None
+        prior_age = None
+        saw_stale_prior = False
+        for bucket_map in buckets:
+            b_ah, b_ts = _evidence_bucket_values(
+                _evidence_row(bucket_map, iid))
+            if b_ah is None or b_ah <= 0:
+                continue
+            b_age = _age(b_ts)
+            if b_age is not None and 0 <= b_age <= fallback_max:
+                prior_ah, prior_age = b_ah, b_age
+                break
+            saw_stale_prior = True
+        if prior_ah is None:
+            reason = "stale_5m_avg_high" if saw_stale_prior else tier1_reason
+            return BuySellEvidence(source=None, age_s=tier1_age, reason=reason)
+        # Fresh latest high print is REQUIRED for tier 2.
+        try:
+            high_v, high_ts_v = _side_price_ts(latest_row, "high")
+        except Exception:
+            high_v, high_ts_v = None, None
+        high_f = _evidence_num(high_v)
+        high_ts_f = _evidence_num(high_ts_v)
+        place_h = _evidence_num(_cfg_get(
+            cfg, "placement_max_age_h", "max_placement_age_h", default=0.25))
+        place_max_s = place_h * 3600.0 if place_h is not None and place_h > 0 else None
+        high_age = _age(high_ts_f)
+        if (high_f is None or high_f <= 0 or place_max_s is None
+                or high_age is None or not (0 <= high_age <= place_max_s)):
+            return BuySellEvidence(source=None, age_s=float(prior_age),
+                                   reason="prior_5m_latest_stale")
+        cap = min(int(prior_ah), int(high_f))
+        if cap <= 0:
+            return BuySellEvidence(source=None, age_s=float(prior_age),
+                                   reason="prior_5m_latest_stale")
+        return BuySellEvidence(cap=cap, source="5m_prior",
+                               age_s=float(prior_age), reason="ok")
+    except Exception:
+        return BuySellEvidence(reason="no_5m_avg_high")
+
+
 # --- ranking ------------------------------------------------------------------
 
 def _sleep_stats_usable(stats, min_days: int) -> bool:
@@ -578,18 +744,8 @@ def rank(mapping: dict[int, ItemMapping], latest: dict[int, Latest],
     guide_dev_frac = _cfg_frac(cfg, "guide_max_deviation_pct", "guide_deviation_frac", 0.20)
     max_item_price = float(_cfg_get(cfg, "max_item_price", default=2_000_000))
     min_order_value = float(_cfg_get(cfg, "min_order_value_gp", default=0) or 0)
-    if sleep:
-        _sleep_floor = _cfg_get(cfg, "min_profit_per_slot_hour_sleep_gp", default=None)
-        min_profit_slot_h = float(
-            _sleep_floor if _sleep_floor is not None
-            else (_cfg_get(cfg, "min_profit_per_slot_hour_gp", default=0) or 0))
-    elif afk:
-        min_profit_slot_h = float(_cfg_get(
-            cfg, "min_profit_per_slot_hour_afk_gp", default=1500.0) or 0)
-    else:
-        min_profit_slot_h = float(_cfg_get(cfg, "min_profit_per_slot_hour_gp", default=0) or 0)
+    min_profit_slot_h = slot_hour_floor_gp(cfg, mode_norm)
     entry_guard = bool(_cfg_get(cfg, "entry_five_min_sell_guard", default=True))
-    entry_guard_max_age_s = float(_cfg_get(cfg, "entry_five_min_max_age_s", default=900) or 900)
     if sleep:
         min_cycle_profit = float(_cfg_get(
             cfg, "min_cycle_profit_sleep", default=10_000))
@@ -795,19 +951,10 @@ def rank(mapping: dict[int, ItemMapping], latest: dict[int, Latest],
         # fresh 5m avg_high and require the realistic margin to clear
         # the mode floor.  Missing/stale 5m -> reject (awake+guard).
         if not sleep and not afk and entry_guard:
-            fm_guard = five_min.get(item_id) if isinstance(five_min, dict) else None
-            fm_ah = getattr(fm_guard, "avg_high", None) if fm_guard is not None else None
-            fm_ts = getattr(fm_guard, "timestamp", None) if fm_guard is not None else None
-            if fm_ah is None or fm_ts is None:
+            _ev = buy_sell_evidence(item_id, five_min, five_buckets, lat, cfg, now)
+            if _ev.cap is None or _ev.cap <= 0:
                 continue
-            try:
-                fm_ah_i = int(fm_ah)
-                fm_age = now - int(fm_ts)
-            except (TypeError, ValueError):
-                continue
-            if fm_ah_i <= 0 or not (0 <= fm_age <= entry_guard_max_age_s):
-                continue
-            s_real = int(norm(item_id, max(1, min(int(sell_price), fm_ah_i))))
+            s_real = int(norm(item_id, max(1, min(int(sell_price), _ev.cap))))
             if s_real < 1:
                 continue
             sell_price = s_real

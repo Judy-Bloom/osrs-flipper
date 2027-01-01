@@ -732,10 +732,13 @@ class VerifySetupEntryAssistTests(unittest.TestCase):
 
 
 class BuySpeedPassTests(unittest.TestCase):
-    def _bare(self, states_on_escape=None, initial=State.GE_SEARCH):
+    def _bare(self, states_on_back=None, initial=State.GE_SEARCH):
+        # Recovery now clicks BACK from GE_SEARCH (Escape closed the
+        # whole GE in every logged live case); never Escape.
+        from flipper.ge import BACK_BTN as _BACK
         client = object.__new__(GEClient)
         box = {"state": initial, "observed": 0, "escapes": 0,
-               "sleeps": [], "back_calls": 0}
+               "sleeps": [], "back_calls": 0, "clicks": []}
         dummy = np.zeros((10, 10, 3), dtype=np.uint8)
 
         def observed():
@@ -744,8 +747,11 @@ class BuySpeedPassTests(unittest.TestCase):
 
         def press_escape():
             box["escapes"] += 1
-            if states_on_escape is not None:
-                box["state"] = states_on_escape
+
+        def click_verified(x, y):
+            box["clicks"].append((x, y))
+            if (x, y) == _BACK and states_on_back is not None:
+                box["state"] = states_on_back
 
         def safe_back():
             box["back_calls"] += 1
@@ -754,6 +760,7 @@ class BuySpeedPassTests(unittest.TestCase):
 
         client._observed_state = observed
         client._press_escape = press_escape
+        client._click_frame_verified = click_verified
         client._safe_back_to_open = safe_back
         client._sleep = lambda s: box["sleeps"].append(float(s))
         client._assert_not_panicked = lambda: None
@@ -765,33 +772,43 @@ class BuySpeedPassTests(unittest.TestCase):
         self.assertEqual(box["escapes"], 0)
         self.assertEqual(box["sleeps"], [])
         self.assertEqual(box["back_calls"], 0)
+        self.assertEqual(box["clicks"], [])
 
-    def test_recover_search_escape_to_ge_open_no_back(self):
-        client, box = self._bare(states_on_escape=State.GE_OPEN)
+    def test_recover_search_back_to_ge_open_no_escape(self):
+        from flipper.ge import BACK_BTN as _BACK
+        client, box = self._bare(states_on_back=State.GE_OPEN)
         self.assertIs(client._recover_from_search_failure(), State.GE_OPEN)
-        self.assertEqual(box["escapes"], 1)
+        self.assertEqual(box["escapes"], 0)
+        self.assertEqual(box["clicks"], [_BACK])
         self.assertEqual(box["back_calls"], 0)
         self.assertTrue(all(s <= 0.08 for s in box["sleeps"]))
 
-    def test_recover_search_escape_to_setup_uses_in_ge_back(self):
-        client, box = self._bare(states_on_escape=State.GE_SETUP)
+    def test_recover_search_back_to_setup_uses_in_ge_back(self):
+        from flipper.ge import BACK_BTN as _BACK
+        client, box = self._bare(states_on_back=State.GE_SETUP)
         self.assertIs(client._recover_from_search_failure(), State.GE_OPEN)
-        self.assertEqual(box["escapes"], 1)
+        self.assertEqual(box["escapes"], 0)
+        self.assertEqual(box["clicks"], [_BACK])
         self.assertEqual(box["back_calls"], 1)
 
-    def test_recover_escape_to_unknown_stops_without_back(self):
+    def test_recover_back_to_unknown_stops_without_further_clicks(self):
         # Outside-GE screens detect as UNKNOWN in this State enum.
-        client, box = self._bare(states_on_escape=State.UNKNOWN)
+        from flipper.ge import BACK_BTN as _BACK
+        client, box = self._bare(states_on_back=State.UNKNOWN)
         self.assertIs(client._recover_from_search_failure(), State.UNKNOWN)
-        self.assertEqual(box["escapes"], 1)
+        self.assertEqual(box["escapes"], 0)
+        self.assertEqual(box["clicks"], [_BACK])
         self.assertEqual(box["back_calls"], 0)
 
     def test_recover_bounded_with_noop_sleep(self):
-        client, box = self._bare(states_on_escape=State.GE_SEARCH)
+        from flipper.ge import BACK_BTN as _BACK
+        client, box = self._bare(states_on_back=State.GE_SEARCH)
         self.assertIs(client._recover_from_search_failure(), State.GE_SEARCH)
-        self.assertEqual(box["escapes"], 1)
-        # initial grab + at most 8 polls: stubbed sleeps cannot spin.
-        self.assertLessEqual(box["observed"], 9)
+        self.assertEqual(box["escapes"], 0)
+        # Exactly one BACK click, then bounded polling (no hammering).
+        self.assertEqual(box["clicks"], [_BACK])
+        # initial + re-observe + at most 8 polls: stubbed sleeps cannot spin.
+        self.assertLessEqual(box["observed"], 10)
         self.assertEqual(box["back_calls"], 0)
 
     def test_label_ocr_pixel_memo_across_frame_objects(self):
