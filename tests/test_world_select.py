@@ -1,7 +1,7 @@
 """Automatic F2P world selection / members-world rejection recovery
 (2026-12-26 live wedge).
 
-Live root cause: F2P account `shrewd jude` was left on members World
+Live root cause: F2P account `test user` was left on members World
 323. Clicking Play Now produced "You need a members' account to use
 this world" [Switch World] [Back], and relogin looped forever
 (timeout_login_not_verified / unknown_not_logged_in).

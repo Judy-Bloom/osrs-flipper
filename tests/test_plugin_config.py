@@ -28,8 +28,8 @@ def fresh_state(**overrides):
         "loggedIn": True,
         "gameState": "LOGGED_IN",
         "inventoryLoaded": True,
-        "accountHash": "1740219138364663650",  # numeric string in real Bridge
-        "rsn": "shrewd jude",
+        "accountHash": "1234567890123456789",  # numeric string in real Bridge
+        "rsn": "test user",
         "health": {"since": "2026-12-24T22:11:07.020Z", "eventsWritten": 45,
                    "writeFailures": 0, "readFailures": 0, "anomalies": 0,
                    "reconcileFixes": 3, "overflowed": 0, "pending": 0},
@@ -139,14 +139,14 @@ class BridgeTrustTest(unittest.TestCase):
             errs = ps.bridge_trust_errors(s, expected_account_hash=want)
             self.assertTrue(any("accountHash" in e for e in errs))
         self.assertEqual(
-            ps.bridge_trust_errors(s, expected_account_hash=1740219138364663650), [])
+            ps.bridge_trust_errors(s, expected_account_hash=1234567890123456789), [])
         self.assertEqual(
-            ps.bridge_trust_errors(s, expected_account_hash="1740219138364663650"), [])
+            ps.bridge_trust_errors(s, expected_account_hash="1234567890123456789"), [])
 
     def test_wrong_rsn_rejected_case_insensitive(self):
         s = fresh_state()
         self.assertTrue(ps.bridge_trust_errors(s, expected_rsn="someone else"))
-        self.assertEqual(ps.bridge_trust_errors(s, expected_rsn="Shrewd Jude"), [])
+        self.assertEqual(ps.bridge_trust_errors(s, expected_rsn="Test User"), [])
 
     def test_health_cumulative_nonzero_alone_not_rejected(self):
         s = fresh_state()
@@ -257,7 +257,7 @@ class ConfigLoadTest(unittest.TestCase):
         return Config.load(p)
 
     def test_happy_path_and_defaults(self):
-        cfg = self.load_data({"min_margin_gp": 75, "expected_rsn": "shrewd jude",
+        cfg = self.load_data({"min_margin_gp": 75, "expected_rsn": "test user",
                               "capture_region": [0, 0, 920, 640]})
         self.assertEqual(cfg.min_margin_gp, 75)
         self.assertTrue(cfg.dry_run)
@@ -349,8 +349,8 @@ class ConfigLoadTest(unittest.TestCase):
             Config.load(p)
 
     def test_expected_account_hash_digit_string_coerced(self):
-        cfg = self.load_data({"expected_account_hash": "1740219138364663650"})
-        self.assertEqual(cfg.expected_account_hash, 1740219138364663650)
+        cfg = self.load_data({"expected_account_hash": "1234567890123456789"})
+        self.assertEqual(cfg.expected_account_hash, 1234567890123456789)
 
     def test_stage_ramp_and_pin_glyph_json_overrides(self):
         cfg = self.load_data({"enforce_stage_ramp": True, "default_stage": 2,

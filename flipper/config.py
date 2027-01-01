@@ -258,7 +258,7 @@ class Config:
     # -- GE Bridge account pinning -------------------------------------
     # expected_account_hash: RuneLite accountHash for the ONE account
     # this bot may trade on. GE Bridge writes accountHash as a numeric
-    # *string* (e.g. "1740219138364663650") in state.json; here it is an
+    # *string* (e.g. "1234567890123456789") in state.json; here it is an
     # int (or None = unpinned). Digit strings in JSON are coerced to int.
     expected_account_hash: int | None = None
     expected_rsn: str | None = None  # optional extra pin, case-insensitive

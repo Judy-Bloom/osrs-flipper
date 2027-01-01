@@ -407,7 +407,7 @@ class ClientRecoveryLoginStepTests(unittest.TestCase):
         with mock.patch("flipper.capture.window_info", return_value=None):
             self.assertFalse(sup._client_window_present())
         good = SimpleNamespace(
-            title="RuneLite - shrewd jude", rect=(10, 10, 1435, 949))
+            title="RuneLite - test user", rect=(10, 10, 1435, 949))
         with mock.patch("flipper.capture.window_info", return_value=good):
             self.assertTrue(sup._client_window_present())
 

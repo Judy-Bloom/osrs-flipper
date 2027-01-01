@@ -252,7 +252,7 @@ class MultiAccountGuardTests(ReviewFixTestCase):
         self.assertEqual(FakeGEClient.instances, [])
 
     def test_pinned_config_allows_live_buy_with_multi_account_dir(self):
-        cfg = self.live_cfg(expected_account_hash=1740219138364663650)
+        cfg = self.live_cfg(expected_account_hash=1234567890123456789)
         ps.configure_bridge_account(cfg.expected_account_hash, None)
         with mock.patch.object(main, "_bridge_account_dirs",
                                return_value=self.TWO_DIRS), \

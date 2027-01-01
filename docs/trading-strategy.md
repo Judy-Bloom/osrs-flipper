@@ -107,7 +107,7 @@ Where earlier sections disagree, this section wins:
   150 buy fills accounted: 119 consumed, 31 open; no active offer; no
   kv lot). With the daemon stopped and ledger backed up, appended the
   tracked kv held lot `1798382862403:1440` qty 31 @464 plus audit marker
-  `held_lot_manual_reconcile:1740219138364663650`; no lots, sales, or
+  `held_lot_manual_reconcile:1234567890123456789`; no lots, sales, or
   allocation rows were mutated. Held inventory 7→8 stacks / +14,384 gp
   basis (well under 12-stack / 2.42M cap).
 
@@ -2155,7 +2155,7 @@ and analytics compatibility (`active`/`awake`/`day` alias awake;
   tracked lot to zero.
 - **Action:** explicit sqlite backup `pre_reconcile_ledger_1798504211.db`
   (plus stop-helper backup `pre_turnover_ledger_4gunxh63.db`); added one
-  kv `held_lots:1740219138364663650` entry:
+  kv `held_lots:1234567890123456789` entry:
   `{"key":"reconcile-20261228:1073","placed_key":null,"item_id":1073,
   "item_name":"Adamant platelegs","qty":89,"cost_unit":3623.0}`.
   Cost basis = worst open lot cost (3623) conservatively; FIFO/worst-lot

@@ -2,7 +2,7 @@
 
 **As of December 28, 2026, 16:14:59 local time**
 
-Account: `shrewd jude` / `1740219138364663650`
+Account: `test user` / `1234567890123456789`
 
 > Read-only review produced by an Astra subagent (`openai/gpt-6.3-astra#medium`)
 > using `flipper/ledger.db`, Bridge `events.jsonl`, and Bridge `state.json`

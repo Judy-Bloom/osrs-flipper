@@ -1,6 +1,6 @@
 # Astra round 3: F2P Grand Exchange strategy and execution review
 
-**Account:** `shrewd jude` · `1740219138364663650` · main game, world 301 at cutoff · slots 0–2
+**Account:** `test user` · `1234567890123456789` · main game, world 301 at cutoff · slots 0–2
 
 **Cutoff:** 2026-12-30 18:01:02 local (UTC−09:00) / 2026-12-31 03:01:02 UTC
 
@@ -423,7 +423,7 @@ SELECT strftime('%Y-%m-%d %H',ts,'unixepoch','-9 hours') AS hour_local,
        sum(gross_gp) AS gross, sum(tax_gp) AS tax, sum(net_gp) AS net,
        sum(realized_pnl) AS pnl, 100.0*sum(realized_pnl)/sum(cost_basis) AS roi_pct
 FROM sales
-WHERE account='1740219138364663650' AND ts>=:A AND ts<:B
+WHERE account='1234567890123456789' AND ts>=:A AND ts<:B
   AND realized_pnl IS NOT NULL
 GROUP BY hour_local ORDER BY hour_local;
 
@@ -432,7 +432,7 @@ SELECT p.placed_at_key,p.slot,p.item_id,p.side,p.completed_quantity,
 FROM slot_plans p LEFT JOIN fills f
   ON f.account=p.account AND f.slot=p.slot AND f.item_id=p.item_id
  AND f.side=p.side AND f.placed_at_key=p.placed_at_key
-WHERE p.account='1740219138364663650'
+WHERE p.account='1234567890123456789'
 GROUP BY p.placed_at_key,p.slot,p.item_id,p.side
 HAVING p.completed_quantity<>coalesce(sum(f.qty),0)
     OR (p.spent IS NOT NULL AND p.spent<>coalesce(sum(f.gp),0));

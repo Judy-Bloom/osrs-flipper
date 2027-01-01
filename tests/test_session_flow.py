@@ -444,8 +444,8 @@ class EnsureGeCliTest(unittest.TestCase):
 
     def test_scope_from_config_pins(self):
         self.assertEqual(main_mod._ensure_ge_scope(_ensure_ge_cfg(True)), "acct:123")
-        cfg = SimpleNamespace(expected_account_hash=None, expected_rsn="Shrewd Jude")
-        self.assertEqual(main_mod._ensure_ge_scope(cfg), "rsn:shrewd jude")
+        cfg = SimpleNamespace(expected_account_hash=None, expected_rsn="Test User")
+        self.assertEqual(main_mod._ensure_ge_scope(cfg), "rsn:test user")
         cfg = SimpleNamespace(expected_account_hash=None, expected_rsn=None)
         self.assertEqual(main_mod._ensure_ge_scope(cfg), "default")
 

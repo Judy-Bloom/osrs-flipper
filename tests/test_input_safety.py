@@ -384,7 +384,7 @@ class CaptureTests(unittest.TestCase):
         fake = FakeUser32()
         # First visible RuneLite window in enumeration is the small
         # RuneLite Launcher splash; the real client is the larger frame.
-        fake.titles[HWND] = "RuneLite - shrewd jude"
+        fake.titles[HWND] = "RuneLite - test user"
         fake.rects[HWND] = (10, 10, 1435, 949)
         fake.titles[OTHER] = "RuneLite Launcher"
         fake.rects[OTHER] = (100, 100, 350, 480)
@@ -397,7 +397,7 @@ class CaptureTests(unittest.TestCase):
             min_size=(400, 300), prefer_largest=True)
         self.assertIsNotNone(info)
         self.assertEqual(info.hwnd, HWND)
-        self.assertEqual(info.title, "RuneLite - shrewd jude")
+        self.assertEqual(info.title, "RuneLite - test user")
         self.assertIsNone(find_window_info(
             "RuneLite", user32=fake,
             exclude_title_substrings=("RuneLite", "launcher")))
