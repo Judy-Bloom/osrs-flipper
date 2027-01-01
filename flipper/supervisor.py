@@ -54,7 +54,7 @@ import traceback
 from datetime import datetime
 from pathlib import Path
 
-from .config import Config
+from .config import (Config, exposure_per_slot_frac, exposure_total_frac)
 from .economics import net as _econ_net
 from .economics import norm as _econ_norm
 from .economics import required_margin_gp as _econ_required_margin
@@ -2456,20 +2456,20 @@ class Supervisor:
         return fresh, actions
 
     def _exposure_frac(self, cfg=None) -> float:
-        """Mode-specific total exposure cap fraction of equity."""
+        """Mode-specific total exposure cap fraction of equity.
+
+        ACTIVE applies its 10% cap per slot on all three F2P slots, so the
+        total cap is 30%; AFK (45%) and SLEEP (40%) are unchanged.
+        """
         cfg = cfg if cfg is not None else getattr(self, "cfg", None)
-        mode = str(getattr(self, "mode", MODE_ACTIVE) or MODE_ACTIVE).strip().lower()
-        if mode in ("sleep", "overnight", "night"):
-            name, default = "exposure_frac_sleep", 0.40
-        elif mode in ("afk", "away", "idle"):
-            name, default = "exposure_frac_afk", 0.45
-        else:
-            name, default = "exposure_frac_awake", 0.10
-        try:
-            val = float(getattr(cfg, name, default))
-            return val if val > 0 else default
-        except (TypeError, ValueError):
-            return default
+        mode = getattr(self, "mode", MODE_ACTIVE) or MODE_ACTIVE
+        return exposure_total_frac(cfg, mode)
+
+    def _exposure_per_slot_frac(self, cfg=None) -> float:
+        """Mode-specific per-order/slot exposure cap fraction of equity."""
+        cfg = cfg if cfg is not None else getattr(self, "cfg", None)
+        mode = getattr(self, "mode", MODE_ACTIVE) or MODE_ACTIVE
+        return exposure_per_slot_frac(cfg, mode)
 
     def _stall_warn_s(self) -> float:
         if is_afk_mode(getattr(self, "mode", MODE_ACTIVE)):
@@ -8082,10 +8082,14 @@ class Supervisor:
                 frac = float(getattr(self.cfg, "exposure_frac_sleep", 0.40) or 0.40)
             except (TypeError, ValueError):
                 frac = 0.40
+            slot_frac = frac
         else:
             frac = self._exposure_frac()
+            slot_frac = self._exposure_per_slot_frac()
         if committed + total > frac * equity:
             return _refuse("exposure")
+        if total > slot_frac * equity:
+            return _refuse("per_slot_exposure")
         _cap_gp = (float(self._sleep_per_item_cap_gp()) if _sleep_buy
                    else float(getattr(self.cfg, "per_item_cap_gp", 1_000_000) or 1_000_000))
         per_item = min(float(getattr(self.cfg, "per_item_cap_frac_effective", 0.25)) * equity,
@@ -9629,6 +9633,8 @@ class Supervisor:
             qty = min(qty, int(rem))
         frac = self._exposure_frac()
         qty = min(qty, int(max(0.0, frac * equity - committed) // int(price)) if price else 0)
+        slot_frac = self._exposure_per_slot_frac()
+        qty = min(qty, int(max(0.0, slot_frac * equity) // int(price)) if price else 0)
         qty = human_buy_qty(qty)
         if qty <= 0 or qty * int(price) < int(self.cfg.min_order_value_gp):
             return False, "fresh coins/limit/exposure cannot fund replacement at floor"
@@ -9728,6 +9734,25 @@ class Supervisor:
         _remaining_budget = (None if max_buy_cost_budget is None
                              else int(max(0, max_buy_cost_budget)))
         cash_preview = coins
+        # Dry-run exposure preview: track remaining total exposure and the
+        # per-slot cap across sequential virtual placements just like the
+        # live path re-reads committed exposure for each slot.
+        _preview_equity = None
+        _preview_exp_left = None
+        _preview_slot_cap = None
+        if isinstance(state, dict):
+            try:
+                _pe, _pc, _ = self._equity_and_committed(state, offers)
+                if _pe is not None and float(_pe) > 0:
+                    _preview_equity = float(_pe)
+                    _preview_exp_left = max(
+                        0.0, self._exposure_frac() * _preview_equity - float(_pc))
+                    _preview_slot_cap = (
+                        self._exposure_per_slot_frac() * _preview_equity)
+            except Exception:
+                _preview_equity = None
+                _preview_exp_left = None
+                _preview_slot_cap = None
         # Bounded setup attempts per cycle: clean pre-Confirm skips
         # retry the SAME item up to 3 times with a fresh frame before
         # cooling it down and rotating. Per-slot cap (9 = 3 items x 3
@@ -9857,6 +9882,10 @@ class Supervisor:
                     if _remaining_budget is not None and buy > 0 \
                             and qty * buy > _remaining_budget:
                         qty = int(max(0, _remaining_budget) // buy)
+                    if _preview_slot_cap is not None and buy > 0:
+                        qty = min(qty, int(_preview_slot_cap // buy))
+                    if _preview_exp_left is not None and buy > 0:
+                        qty = min(qty, int(_preview_exp_left // buy))
                     qty = human_buy_qty(qty)
                     min_profit = self._min_cycle_profit()
                     if qty <= 0 or qty * buy < int(self.cfg.min_order_value_gp) \
@@ -9882,6 +9911,9 @@ class Supervisor:
                                        f"{qty * buy:,}gp from inventory cash (dry-run)"))
                     placed_ids.add(iid)
                     cash_preview -= qty * buy
+                    if _preview_exp_left is not None:
+                        _preview_exp_left = max(
+                            0.0, _preview_exp_left - qty * buy)
                     if _remaining_budget is not None:
                         _remaining_budget -= qty * buy
                     _inv_allowance -= 1
@@ -9975,6 +10007,8 @@ class Supervisor:
                 per_item_cap = min(float(getattr(self.cfg, "per_item_cap_frac", 0.25) or 0.25) * equity,
                                    _cap_gp)
                 qty = min(qty, int(per_item_cap // buy))
+                slot_cap = self._exposure_per_slot_frac() * equity
+                qty = min(qty, int(slot_cap // buy))
                 # Size down to remaining held-inventory basis headroom before
                 # the order-value/profit floors (same cap semantics as
                 # cash/exposure/limit; headroom never exceeded).
@@ -10332,6 +10366,8 @@ class Supervisor:
         qty = int((int(coins) - self._buffer_for(equity_f)) // bid)
         frac = self._exposure_frac()
         qty = min(qty, int(max(0.0, frac * equity_f - float(committed or 0)) // bid))
+        slot_frac = self._exposure_per_slot_frac()
+        qty = min(qty, int(max(0.0, slot_frac * equity_f) // bid))
         per_item_cap = min(float(getattr(self.cfg, "per_item_cap_frac", 0.25) or 0.25) * equity_f,
                            float(getattr(self.cfg, "per_item_cap_gp", 1_000_000) or 1_000_000))
         qty = min(qty, int(per_item_cap // bid))

@@ -553,13 +553,17 @@ Capital caps (all relative to `I`, re-measured each session/collection):
 
 ```text
 per_item_cap = min(0.25 * I, 1_000_000)   # awake/AFK; sleep uses 4_000_000
-exposure_cap = 0.10 * I   # awake committed capital (2027-01-01 owner); sleep uses 0.40 * I
+per_slot_exposure_awake = 0.10 * I  # ACTIVE per-slot order exposure (2027-01-01 owner)
+exposure_cap_awake = 3 * per_slot_exposure_awake = 0.30 * I  # total across 3 F2P slots
+exposure_cap = 0.45 * I AFK / 0.40 * I SLEEP  # existing total caps unchanged
 ```
 
 Order quantity:
 
 ```text
-Q_cash  = floor(min(per_item_cap, remaining_total_exposure) / B)
+Q_cash  = floor(min(per_item_cap, per_slot_cap, remaining_total_exposure) / B)
+# ACTIVE: per_slot_cap = 0.10 * I each slot, total committed/open cap = 0.30 * I
+# AFK: total cap 0.45 * I; SLEEP: total cap 0.40 * I
 Q_limit = R                                   # +inf when limit unknown
 # Sleep (2026-12-30, §37): one unattended order may draw on 3 x 4h limit windows:
 # Q_limit_sleep = remaining_now + (sleep_buy_limit_windows - 1) * limit
@@ -789,8 +793,9 @@ actions do read-only screen captures for polling and leave the cursor alone.
    `coins is not None` (loaded inventory with zero coins returns `0` — never a
    configured estimate/out `inventory_cash_gp` fallback; `None` = refuse);
    `qty*price ≤ liquid_coins − max(100_000, 5% of equity I)`;
-   per-item `qty*price ≤ min(25%*I, 1_000_000)`; total buy exposure ≤50% `I`
-   awake / ≤40% `I` sleep; fresh buy-limit remaining (§8.6) including open
+   per-item `qty*price ≤ min(25%*I, 1_000_000)`; ACTIVE per-slot buy
+   exposure ≤10% `I` each (total across 3 slots ≤30% `I`), AFK total ≤45% `I`,
+   SLEEP total ≤40% `I`; fresh buy-limit remaining (§8.6) including open
    reservations. After Confirm, Bridge verification of the exact
    item/side/price/qty is required before reporting placement (§8.8). Never
    withdraw from/deposit to bank; GE-main Collect only for fully completed
@@ -1141,7 +1146,8 @@ max_drop_vs_recent_avg_h_pct = 0.0   # falling-high guard vs bucket avg_high; 0=
 max_item_price = 2_000_000        # unit-price filter only; NOT the per-order cap below
 per_item_cap_frac = 0.25; per_item_cap_gp = 1_000_000
 sleep_per_item_cap_gp = 4_000_000; sleep_buy_limit_windows = 3
-exposure_frac_awake = 0.10; exposure_frac_sleep = 0.40
+exposure_frac_awake = 0.10   # ACTIVE per-slot cap; total = 3 x 0.10 = 0.30
+exposure_frac_afk = 0.45; exposure_frac_sleep = 0.40   # total caps unchanged
 min_cash_buffer_gp = 100_000; cash_buffer_frac = 0.05
 share_join = 0.10; share_penny_awake = 0.25; share_penny_sleep = 0.25
 sleep_queue_share = 0.25
@@ -1730,7 +1736,7 @@ and analytics compatibility (`active`/`awake`/`day` alias awake;
 
 - **ACTIVE (awake, default):** existing behaviour unchanged - adaptive
   3s/10s cycle poll (wakes on Bridge board/fill/coin changes), active
-  slot rotation/stall turnover, awake margin floor per §36 (2.0% since 2026-12-30), 10% awake exposure (2027-01-01 owner), 1h fill
+  slot rotation/stall turnover, awake margin floor per §36 (2.0% since 2026-12-30), 10% ACTIVE exposure per slot (30% total across 3 F2P slots; 2027-01-01 owner), 1h fill
   horizon, 5m guards/freshness.
 - **AFK (`mode="afk"`):** sparse operator cadence + slightly longer-term
   trades. After each cycle the daemon sleeps one randomized interval in
@@ -2943,12 +2949,16 @@ Offline-tested in `tests/test_pacing_optimizer.py` and
 
 ## 43. 2027-01-01 - Awake exposure 10% + Rune warhammer blue-R query OCR
 
-- **ACTIVE exposure cap lowered to 10% of equity** (`exposure_frac_awake`
-  0.50 -> 0.10) per owner instruction. Applied consistently in
-  `strategy.rank`, supervisor `_exposure_frac` and the GE pre-Confirm
-  exposure check; AFK (0.45) and SLEEP (0.40) mode caps are unchanged.
-  At ~16M equity the three-active-slot total buy exposure is now ~1.6M
-  (previously ~8M); per-item cap and cash/other guards are unchanged.
+- **ACTIVE exposure cap is 10% of equity PER SLOT** (`exposure_frac_awake`
+  = 0.10 per slot, clarified by owner: not 10% total). Each of the 3 F2P
+  slots may commit up to 10% of equity (total ACTIVE cap = 3 × 10% = 30%;
+  helper `exposure_total_frac`). Applied consistently in `strategy.rank`,
+  supervisor sizing/Confirm (`_exposure_frac` total + `_exposure_per_slot_frac`
+  per slot) and the GE pre-Confirm per-slot/total checks; AFK (0.45 total)
+  and SLEEP (0.40 total) mode caps are unchanged. Per-item cap
+  `min(25%*I, 1M)` and cash/other guards still apply on top. At ~16M equity
+  the three-active-slot total buy exposure budget is ~4.8M (per-slot 1.6M,
+  though the 1M per-item cap usually binds per order).
 - **Rune warhammer query OCR fix:** the blue search-query readback
   matched narrow capital `R` as lowercase `p` (`pune warhammer`; R 0.778
   vs p 0.816) and WinRT read `Rune werhemmer`/`Rune warhommer` on all

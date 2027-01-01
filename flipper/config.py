@@ -38,10 +38,59 @@ FLIP_DIR = Path(__file__).resolve().parent
 
 # Hard safety floors (gp). Config values below these raise ValueError on load.
 MIN_CASH_BUFFER_GP = 100_000
+F2P_GE_SLOTS = 3
 
 
 def _is_int(v: object) -> bool:
     return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _exposure_cfg_frac(cfg, name: str, default: float) -> float:
+    try:
+        val = float(getattr(cfg, name, default))
+    except (TypeError, ValueError):
+        return float(default)
+    return val if val > 0 else float(default)
+
+
+def _exposure_mode(mode) -> str:
+    m = str(mode if mode is not None else "").strip().lower()
+    if m in ("sleep", "overnight", "night"):
+        return "sleep"
+    if m in ("afk", "away", "idle"):
+        return "afk"
+    return "awake"
+
+
+def exposure_per_slot_frac(cfg, mode: str = "awake") -> float:
+    """Per-order/slot exposure cap fraction of equity.
+
+    ACTIVE uses ``exposure_frac_awake`` directly (default 0.10 = 10% of
+    equity per slot, 2027-01-01 owner clarification).  AFK and SLEEP keep
+    their existing total-only caps (0.45 / 0.40), returned here so the
+    per-slot clamp is redundant rather than an extra hidden gate.
+    """
+    m = _exposure_mode(mode)
+    if m == "sleep":
+        return min(1.0, _exposure_cfg_frac(cfg, "exposure_frac_sleep", 0.40))
+    if m == "afk":
+        return min(1.0, _exposure_cfg_frac(cfg, "exposure_frac_afk", 0.45))
+    return min(1.0, _exposure_cfg_frac(cfg, "exposure_frac_awake", 0.10))
+
+
+def exposure_total_frac(cfg, mode: str = "awake") -> float:
+    """Total committed/open exposure cap fraction of equity.
+
+    ACTIVE allows the per-slot cap on each of the three F2P slots, so its
+    total cap is ``3 * exposure_frac_awake`` (default 0.30).  AFK (0.45)
+    and SLEEP (0.40) keep their documented total caps unchanged.
+    """
+    m = _exposure_mode(mode)
+    if m == "sleep":
+        return min(1.0, _exposure_cfg_frac(cfg, "exposure_frac_sleep", 0.40))
+    if m == "afk":
+        return min(1.0, _exposure_cfg_frac(cfg, "exposure_frac_afk", 0.45))
+    return min(1.0, exposure_per_slot_frac(cfg, m) * F2P_GE_SLOTS)
 
 
 @dataclass
@@ -270,7 +319,7 @@ class Config:
     # -- Capital / exposure caps ----------------------------------------
     per_item_cap_frac: float = 0.25        # of equity, per item
     per_item_cap_gp: int = 1_000_000  # halved 2M->1M (entry-care); NOT max_item_price (unit-price filter)
-    exposure_frac_awake: float = 0.10      # total open exposure / equity (2027-01-01 owner: 10%)
+    exposure_frac_awake: float = 0.10      # ACTIVE per-slot exposure / equity (3 slots => 30% total)
     exposure_frac_sleep: float = 0.40
     min_cash_buffer_gp: int = 100_000      # floor for min_buffer_for_equity
     cash_buffer_frac: float = 0.05         # of equity

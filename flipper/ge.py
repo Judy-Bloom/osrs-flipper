@@ -27,7 +27,7 @@ import numpy as np
 from . import economics, minimap as _minimap, plugin_state as ps
 from . import world_switcher as _world_switcher
 from .capture import ScreenCapture, WindowInfo, find_window_info, get_window_rect
-from .config import Config
+from .config import (Config, exposure_per_slot_frac, exposure_total_frac)
 from .input_controller import InputController, PanicHalt, VK_UP
 from .prices import PricesClient
 from .vision import Match, Vision
@@ -6477,8 +6477,9 @@ class GEClient:
         with I = liquid coins + reserved unfilled buy gp + non-coin
         inventory stack value at Bridge guide prices (a conservative
         estimate), per-item cap min(25%*I, per_item_cap_gp) (sleep uses
-        sleep_per_item_cap_gp), total exposure <= 50% I awake / 45% I afk /
-        40% I sleep, and the 4h buy limit including reservations synced from
+        sleep_per_item_cap_gp), ACTIVE per-slot exposure <= 10% I each
+        (=> 30% I total across 3 slots), AFK total <= 45% I, SLEEP total
+        <= 40% I, and the 4h buy limit including reservations synced from
         current Bridge offers into the ledger.  Sleep buys may exceed the
         single 4h remaining allowance by drawing on additional full limit
         windows up to sleep_buy_limit_windows (default 3 = 12h); awake/afk
@@ -6585,9 +6586,11 @@ class GEClient:
         if same_item_gp + total > per_item_cap:
             return False, (f"per-item exposure {same_item_gp + total:,}gp exceeds "
                            f"cap {per_item_cap:,}gp (per-item cap, equity={equity:,})")
-        exposure_frac = float(getattr(
-            self.cfg, f"exposure_frac_{buy_mode}",
-            0.40 if sleep_mode else (0.45 if buy_mode == "afk" else 0.10)))
+        exposure_frac = exposure_total_frac(self.cfg, buy_mode)
+        per_slot_frac = exposure_per_slot_frac(self.cfg, buy_mode)
+        if total > per_slot_frac * equity:
+            return False, (f"per-slot buy exposure {total:,}gp exceeds "
+                           f"{per_slot_frac:.0%} of equity {equity:,}")
         if reserved_gp + total > exposure_frac * equity:
             return False, (f"total buy exposure {reserved_gp + total:,}gp exceeds "
                            f"{exposure_frac:.0%} of equity {equity:,}")

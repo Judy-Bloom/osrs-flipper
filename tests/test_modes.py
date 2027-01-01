@@ -17,7 +17,9 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from flipper.config import Config  # noqa: E402
+from flipper.config import (  # noqa: E402
+    Config, exposure_per_slot_frac, exposure_total_frac,
+)
 from flipper.console_pause import (  # noqa: E402
     ConsolePauseControl, drive_mode_request,
 )
@@ -64,6 +66,15 @@ class AfkConfigEconomicsTests(unittest.TestCase):
         self.assertEqual(cfg.min_margin_pct_afk, 3.5)
         self.assertEqual(cfg.exposure_frac_awake, 0.10)
         self.assertEqual(cfg.exposure_frac_afk, 0.45)
+        # ACTIVE is 10% per slot => 30% total across 3 usable slots;
+        # AFK/SLEEP keep their total caps unchanged.
+        for mode in ("awake", "active", "day"):
+            self.assertAlmostEqual(exposure_per_slot_frac(cfg, mode), 0.10)
+            self.assertAlmostEqual(exposure_total_frac(cfg, mode), 0.30)
+        self.assertAlmostEqual(exposure_per_slot_frac(cfg, "afk"), 0.45)
+        self.assertAlmostEqual(exposure_total_frac(cfg, "afk"), 0.45)
+        self.assertAlmostEqual(exposure_per_slot_frac(cfg, "sleep"), 0.40)
+        self.assertAlmostEqual(exposure_total_frac(cfg, "sleep"), 0.40)
         self.assertEqual(cfg.fill_horizon_afk_h, 2.0)
         self.assertEqual(cfg.afk_max_stall_age_s, 14400.0)
         self.assertEqual(cfg.afk_stall_warn_s, 3600.0)
@@ -510,7 +521,9 @@ class SupervisorModeSwitchTests(unittest.TestCase):
             self.assertEqual(sup._fresh_max_age_s(), 3600.0)
             self.assertEqual(sup._max_stall_age_s("active_buy"), 1800.0)
             self.assertEqual(sup._stall_warn_s(), 600)
-            self.assertAlmostEqual(sup._exposure_frac(), 0.10)
+            # ACTIVE is 10% per slot => 30% total across 3 F2P slots.
+            self.assertAlmostEqual(sup._exposure_per_slot_frac(), 0.10)
+            self.assertAlmostEqual(sup._exposure_frac(), 0.30)
 
             sup.mode = "afk"
             self.assertEqual(sup._policy_margin(10_000), 350)
@@ -520,6 +533,7 @@ class SupervisorModeSwitchTests(unittest.TestCase):
             self.assertEqual(sup._max_stall_age_s("active_sell"), 14400.0)
             self.assertEqual(sup._stall_warn_s(), 3600.0)
             self.assertAlmostEqual(sup._exposure_frac(), 0.45)
+            self.assertAlmostEqual(sup._exposure_per_slot_frac(), 0.45)
 
             sup.mode = "sleep"
             self.assertEqual(sup._policy_margin(10_000), 500)
@@ -527,6 +541,7 @@ class SupervisorModeSwitchTests(unittest.TestCase):
             self.assertEqual(sup._fresh_max_age_s(), 2.0 * 3600.0)
             self.assertEqual(sup._max_stall_age_s("active_buy"), 8.0 * 3600.0)
             self.assertAlmostEqual(sup._exposure_frac(), 0.40)
+            self.assertAlmostEqual(sup._exposure_per_slot_frac(), 0.40)
 
             # Held liquidity floor follows the mode side-volume field.
             sup.prices = SimpleNamespace(one_hour=lambda: {

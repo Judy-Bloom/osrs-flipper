@@ -557,7 +557,7 @@ class SupervisorSafetyTest(unittest.TestCase):
         self.assertTrue(any("bought" in a for a in out), out)
         buy = sup.client.find("setup_buy_offer")[0]
         # pre-login qty would be 10000; fresh equity 200k: cash cap
-        # (200k-100k)//100=1000, awake 10% exposure cap 20k//100=200 binds
+        # (200k-100k)//100=1000, awake 10% per-slot cap 20k//100=200 binds
         self.assertEqual(buy["args"][1], 200)
 
     def test_cycle_rereads_board_after_stall_phase(self):
@@ -653,7 +653,8 @@ class SupervisorSafetyTest(unittest.TestCase):
         self.assertEqual(len(sup.client.find("setup_buy_offer")), 0)
 
     def test_exposure_cap_limits_quantity(self):
-        # other active buy reserves 100x100=10k; equity 400k, awake cap 10%
+        # other active buy reserves 100x100=10k; equity 400k; ACTIVE is
+        # 10% per slot (40k) with 30% total (120k).
         self.set_offer(0, offer(0, "BUYING", item_id=9999, name="Other",
                                 listed=100, total=100, completed=0, remaining=100))
         self.set_coins(390_000)
@@ -662,10 +663,55 @@ class SupervisorSafetyTest(unittest.TestCase):
         out = sup._place_buys(sup._offers(self.state), 390_000, state=self.state)
         buys = sup.client.find("setup_buy_offer")
         self.assertEqual(len(buys), 1)
-        # equity = 390k coins + 10k reserved = 400k; exposure left
-        # = .10*400k - 10k committed = 30k -> 300 units (per-item
-        # cap min(25%*400k, 2M) = 100k does not bind)
+        # equity = 390k coins + 10k reserved = 400k; per-slot cap
+        # .10*400k = 40k -> 400 units; total cap .30*400k - 10k committed
+        # = 110k does not bind (per-item cap 100k does not bind).
+        self.assertEqual(buys[0]["args"][1], 400)
+
+    def test_total_active_exposure_cap_30pct_limits_quantity(self):
+        # 90k reserved elsewhere => equity 400k, committed 90k; total
+        # ACTIVE cap .30*400k=120k leaves 30k; per-slot cap is 40k so
+        # total binds -> 300 units.
+        self.set_offer(0, offer(0, "BUYING", item_id=9999, name="Other",
+                                listed=100, total=900, completed=0, remaining=900))
+        self.set_coins(310_000)
+        sup = self.make_sup(dry=False, candidates=[cand(buy=100, qty=10000, margin=100)])
+        sup.client.buy_mutation = self.buy_mutation()
+        out = sup._place_buys(sup._offers(self.state), 310_000, state=self.state)
+        buys = sup.client.find("setup_buy_offer")
+        self.assertEqual(len(buys), 1)
         self.assertEqual(buys[0]["args"][1], 300)
+
+    def test_before_buy_confirm_refuses_per_slot_exposure(self):
+        sup = self.make_sup(dry=False, candidates=[])
+        self.set_coins(1_000_000)
+        self.set_mapping(2222, "Candidate item", limit=100_000)
+        sup._mapping = {}
+        ok = sup._before_buy_confirm(
+            item_id=2222, quantity=1500, price=100, slot_index=0,
+            bridge_state=self.state)
+        self.assertFalse(ok)
+        self.assertEqual(sup._last_buy_confirm_refusal, "per_slot_exposure")
+
+    def test_dry_run_preview_respects_per_slot_and_total_exposure(self):
+        # equity 1M; other slot reserves 150k => total 30% leaves 150k,
+        # each empty slot capped at 10% = 100k. Slot1 1000x100 = 100k,
+        # slot2 then only 500x100 = 50k remaining total.
+        self.set_offer(0, offer(0, "BUYING", item_id=9999, name="Other",
+                                listed=100, total=1500, completed=0,
+                                remaining=1500))
+        self.set_coins(850_000)
+        sup = self.make_sup(
+            dry=True,
+            candidates=[cand(2222, "Alpha", qty=1000),
+                        cand(3333, "Beta", qty=1000),
+                        cand(4444, "Gamma", qty=1000)])
+        out = sup._place_buys(sup._offers(self.state), 850_000,
+                              state=self.state)
+        joined = "\n".join(out)
+        self.assertIn("slot 1: would buy 1000x Alpha", joined)
+        self.assertIn("slot 2: would buy 500x Beta", joined)
+        self.assertNotIn("slot 2: would buy 1000x", joined)
 
     def test_before_buy_confirm_hook_gates(self):
         sup = self.make_sup(dry=False, candidates=[])

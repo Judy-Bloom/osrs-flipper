@@ -35,7 +35,7 @@ import math
 import time
 from dataclasses import dataclass
 
-from .config import Config
+from .config import (Config, exposure_per_slot_frac, exposure_total_frac)
 from .economics import breakeven, net, norm, required_margin_gp, tax
 from .markets import NON_FLIP_ITEM_IDS
 from .ledger import Ledger
@@ -671,17 +671,10 @@ def rank(mapping: dict[int, ItemMapping], latest: dict[int, Latest],
     per_item_cap = min(
         float(_cfg_get(cfg, "per_item_cap_frac", default=0.25)) * capital,
         _per_item_gp_cap)
-    if sleep:
-        exposure_frac = float(_cfg_get(
-            cfg, "exposure_frac_sleep", default=0.40))
-    elif afk:
-        exposure_frac = float(_cfg_get(
-            cfg, "exposure_frac_afk", default=0.45))
-    else:
-        exposure_frac = float(_cfg_get(
-            cfg, "exposure_frac_awake", default=0.10))
+    exposure_frac = exposure_total_frac(cfg, mode_norm)
+    per_slot_exposure = exposure_per_slot_frac(cfg, mode_norm) * capital
     remaining_exposure = exposure_frac * capital - committed
-    cash_cap_gp = min(per_item_cap, remaining_exposure)
+    cash_cap_gp = min(per_item_cap, per_slot_exposure, remaining_exposure)
     if cash_cap_gp <= 0:
         return []
 
