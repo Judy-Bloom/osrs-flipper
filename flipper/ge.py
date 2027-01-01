@@ -3281,8 +3281,49 @@ class GEClient:
         self._camera_raised_for_login = True
         return True, True
 
+    def _read_login_world_digits(self, frame, m):
+        """Read the bright 'World NNN' digits line above login_world_box
+        with the world-switcher digit templates (WinRT misreads the game
+        font's 418 as IA8/=/1+18, causing needless world-switcher menus)."""
+        try:
+            from . import world_switcher as _ws
+            if frame is None or m is None or getattr(frame, "ndim", 0) != 3:
+                return None
+            fh, fw = frame.shape[:2]
+            x1 = int(round(m.x + 0.54 * m.w))
+            x2 = int(round(m.x + 0.72 * m.w))
+            y1 = int(round(m.y - 0.63 * m.h))
+            y2 = int(round(m.y - 0.01 * m.h))
+            x1, x2 = max(0, x1), min(fw, x2)
+            y1, y2 = max(0, y1), min(fh, y2)
+            if x2 - x1 < 20 or y2 - y1 < 8:
+                return None
+            gray = cv2.cvtColor(frame[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
+            bg = float(np.percentile(gray, 30))
+            thr = max(110.0, bg + 45.0)
+            mask = (gray > thr).astype(np.uint8) * 255
+            glyphs = _ws._segment_glyphs(mask)
+            if not glyphs or len(glyphs) != 3:
+                return None
+            templates = _ws._load_digit_templates(
+                getattr(getattr(self, "cfg", None), "templates_dir", ""))
+            if not templates:
+                return None
+            digits = []
+            for g in glyphs:
+                c = _ws._classify_glyph(g, templates)
+                if c is None:
+                    return None
+                digits.append(c[0])
+            val = int("".join(digits))
+            return val if 1 <= val <= 999 else None
+        except PanicHalt:
+            raise
+        except Exception:
+            return None
+
     def _read_login_world(self, frame):
-        """OCR the login screen's bottom-left world selector box.
+        """Read the login screen's bottom-left world selector box.
 
         Returns the integer world id (e.g. 418) or None when the box /
         OCR is unavailable.  Pure read-only; never sends input."""
@@ -3293,6 +3334,9 @@ class GEClient:
                                       threshold=0.85)
             if m is None:
                 return None
+            _digit_world = self._read_login_world_digits(frame, m)
+            if _digit_world is not None:
+                return _digit_world
             cx, cy = int(round(m.center[0])), int(round(m.center[1]))
             x1 = max(0, cx - 150)
             x2 = min(frame.shape[1], cx + 150)
@@ -6849,6 +6893,37 @@ class GEClient:
             return False
         return True
 
+    @classmethod
+    def _query_consensus_matches(cls, glyph_text, external_texts,
+                                 expected_name) -> bool:
+        """Expected-aware per-character consensus of two OCR readers.
+
+        Accepts only when normalized glyph readback and one WinRT candidate
+        have the same normalized length as the expected item name and every
+        position is matched by at least one reader (exact or the existing
+        constrained digit look-alike map). Catches single-reader glyph
+        confusions like ``pune warhammer`` + ``Rune werhemmer`` while a
+        wrongly typed query (both readers agree on the wrong character)
+        still fails. Leading drops/extra chars fail on length.
+        """
+        exp = cls._norm_q(expected_name)
+        glyph = cls._norm_q(glyph_text)
+        if not exp or not glyph or len(glyph) != len(exp):
+            return False
+        for raw in external_texts or ():
+            ext = cls._norm_q(raw)
+            if len(ext) != len(exp):
+                continue
+            ok = True
+            for g_ch, e_ch, exp_ch in zip(glyph, ext, exp):
+                if not (cls._external_text_matches(g_ch, exp_ch)
+                        or cls._external_text_matches(e_ch, exp_ch)):
+                    ok = False
+                    break
+            if ok:
+                return True
+        return False
+
     def _search_query_external_confirm(self, frame, expected_name) -> bool:
         """Cross-check a glyph-readback mismatch against WinRT OCR.
 
@@ -6961,10 +7036,22 @@ class GEClient:
             _ok = bool(_want) and any(
                 self._external_text_matches(self._norm_q(t), _want)
                 for t in (texts or []))
+            _consensus = False
+            if not _ok and _want:
+                try:
+                    _glyph_txt = self._read_search_query(frame)
+                except PanicHalt:
+                    raise
+                except Exception:
+                    _glyph_txt = None
+                _consensus = self._query_consensus_matches(
+                    _glyph_txt, texts, expected_name)
+                _ok = bool(_consensus)
             self._ui_event(
                 "QUERY_EXTERNAL",
                 f"expected={expected_name!r} ok={_ok}",
-                texts=" | ".join(str(t) for t in (texts or [])))
+                texts=" | ".join(str(t) for t in (texts or [])),
+                consensus=_consensus)
             if len(_memo) >= 64:
                 _memo.clear()
             _memo[_key] = bool(_ok)

@@ -43,6 +43,47 @@ def _page(start, *, override=None):
     return rows
 
 
+LOGIN_PLAY_20270101 = [
+    STATES / "state_20270101T091547372140Z_00019723_login_play.png",
+    STATES / "state_20270101T091552463871Z_00019725_login_play.png",
+]
+
+
+class LoginWorldDigitsTests(unittest.TestCase):
+    def test_digit_reader_reads_418_from_synthetic_world_line(self):
+        import numpy as np
+        from types import SimpleNamespace as _NS
+        cfg = Config()
+        client = GEClient.__new__(GEClient)
+        client.cfg = cfg
+        frame = np.full((949, 1435, 3), 63, dtype=np.uint8)
+        tpls = ws._load_digit_templates(TEMPLATES)
+        x = 178
+        for ch in "418":
+            t = tpls[ch][0]
+            sub = frame[848:868, x:x + 16]
+            sub[t > 127] = (230, 230, 230)
+            x += 18
+        m = _NS(x=26, y=872, w=280, h=43)
+        self.assertEqual(client._read_login_world_digits(frame, m), 418)
+
+    def test_retained_login_play_frames_read_world_418(self):
+        existing = [p for p in LOGIN_PLAY_20270101 if p.is_file()]
+        if not existing:
+            self.skipTest("retained 2027-01-01 login_play frames not present")
+        cfg = Config()
+        client = GEClient.__new__(GEClient)
+        client.cfg = cfg
+        client.vision = Vision(TEMPLATES)
+        client.input = SimpleNamespace(dry_run=True)
+        client.capture = None
+        for path in existing:
+            img = cv2.imread(str(path))
+            self.assertIsNotNone(img)
+            with self.subTest(frame=path.name):
+                self.assertEqual(client._read_login_world(img), 418)
+
+
 class DefaultWorldConfigTests(unittest.TestCase):
     def test_default_world_is_418_and_validated(self):
         self.assertEqual(Config().default_world, 418)

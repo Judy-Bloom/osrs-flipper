@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import cv2
 import numpy as np
@@ -68,6 +69,49 @@ class RuneWarhammerQueryOcrTests(unittest.TestCase):
         self.assertEqual(ch, "R")
         self.assertGreaterEqual(best, 0.95)
         self.assertGreater(best - second, 0.10)
+
+    def test_expected_aware_consensus_handles_other_glyph_misreads(self):
+        # Glyph reader misses the leading R; WinRT misses middle vowels:
+        # jointly every expected character is evidenced.
+        self.assertTrue(GEClient._query_consensus_matches(
+            "pune warhammer",
+            ["Rune werhemmer", "Rune werhemmer",
+             "Rune warhommer", "Rune warhommer"],
+            "Rune warhammer"))
+        # Different single-char glyph confusions are covered generally.
+        self.assertTrue(GEClient._query_consensus_matches(
+            "Dune warhammer", ["Rune warhemmer"], "Rune warhammer"))
+        # Wrong typed text (both readers agree on the wrong vowel), drops,
+        # extra characters and wrong item names still fail closed.
+        self.assertFalse(GEClient._query_consensus_matches(
+            "Rune warhemmer", ["Rune warhemmer"], "Rune warhammer"))
+        self.assertFalse(GEClient._query_consensus_matches(
+            "une warhammer", ["Rune warhammer"], "Rune warhammer"))
+        self.assertFalse(GEClient._query_consensus_matches(
+            "pune warhammers", ["Rune werhemmer"], "Rune warhammer"))
+        self.assertFalse(GEClient._query_consensus_matches(
+            "pune warhammer", ["Rune werhemmer"], "Fire warhammer"))
+
+    @unittest.skipUnless(
+        all((FAILURES / name).is_file() for name in RUNE_FRAMES),
+        "retained Rune warhammer refusal frames not present",
+    )
+    def test_consensus_rescues_frame_when_glyph_lacks_R_variant(self):
+        cfg = Config()
+        client = GEClient.__new__(GEClient)
+        client.cfg = cfg
+        client.vision = Vision(str(cfg.templates_dir))
+        client.capture = None
+        client.input = type("I", (), {"dry_run": True})()
+        client._read_search_query = lambda frame: "pune warhammer"
+        texts = (["Rune werhemmer"] * 4 + ["Rune warhommer"] * 4)
+        from flipper import ocr as ocr_mod
+        frame = cv2.imread(str(FAILURES / RUNE_FRAMES[1]), cv2.IMREAD_COLOR)
+        self.assertIsNotNone(frame)
+        with mock.patch.object(ocr_mod, "_external_read_many",
+                               return_value=texts):
+            self.assertTrue(client._search_query_external_confirm(
+                frame, "Rune warhammer"))
 
     @unittest.skipUnless(
         all((FAILURES / name).is_file() for name in RUNE_FRAMES),
