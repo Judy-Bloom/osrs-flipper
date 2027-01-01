@@ -348,6 +348,9 @@ class Supervisor:
         self._client_recovery_obj = None
         self._client_recovery_next_at = 0.0
         self._post_client_recovery_until = 0.0
+        # Entering ACTIVE from AFK/SLEEP interrupts resting offers once
+        # (verified cancel+collect) so active mode takes the slots over.
+        self._active_takeover_pending = False
         self._last_dash_snapshot = None
         self._last_action_log_at: dict[str, float] = {}
         self._operator_controls_ready = True
@@ -1543,6 +1546,8 @@ class Supervisor:
             self._sleep_armed = False
             self._sleep_return_mode = None
         self.mode = target
+        self._active_takeover_pending = bool(
+            target == MODE_ACTIVE and current != MODE_ACTIVE)
         self._afk_next_check_ts = None
         try:
             self._candidates = None
@@ -1565,6 +1570,24 @@ class Supervisor:
         try:
             self._dash_set_phase(f"mode {mode_label(target)} active",
                                  mode=target)
+        except Exception:
+            pass
+        try:
+            if self._daily_schedule_enabled():
+                sched = self._get_daily_schedule()
+                now = self._schedule_now_dt()
+                scheduled = sched.mode_at(now)
+                if target != scheduled:
+                    nxt = sched.next_transition(now)
+                    self._schedule_write_override(target, nxt.at.timestamp())
+                    self._log_msg(
+                        f"SCHEDULE: manual {mode_label(target)} override held "
+                        f"until {nxt.at:%H:%M}")
+                    self._audit_event(
+                        "schedule_operator_override", mode=target,
+                        until=nxt.at.isoformat())
+                elif scheduled in (MODE_ACTIVE, MODE_AFK):
+                    self._schedule_clear_override()
         except Exception:
             pass
         return True
@@ -1851,6 +1874,8 @@ class Supervisor:
                               event: str = "schedule_mode_changed") -> None:
         current = getattr(self, "mode", MODE_ACTIVE) or MODE_ACTIVE
         self.mode = target
+        self._active_takeover_pending = bool(
+            target == MODE_ACTIVE and current != MODE_ACTIVE)
         self._afk_next_check_ts = None
         try:
             self._candidates = None
@@ -1940,16 +1965,14 @@ class Supervisor:
         if ov is not None:
             ov_mode, ov_until = ov
             if now.timestamp() < float(ov_until):
-                if target == MODE_SLEEP:
-                    if current != ov_mode:
-                        self._schedule_switch_mode(
-                            ov_mode,
-                            f"holding manual override until "
-                            f"{datetime.fromtimestamp(float(ov_until)):%H:%M}",
-                            event="schedule_override_mode")
-                    return "override"
-            else:
-                self._schedule_clear_override()
+                if current != ov_mode:
+                    self._schedule_switch_mode(
+                        ov_mode,
+                        f"holding manual override until "
+                        f"{datetime.fromtimestamp(float(ov_until)):%H:%M}",
+                        event="schedule_override_mode")
+                return "override"
+            self._schedule_clear_override()
 
         if target == MODE_SLEEP:
             if not marker:
@@ -12315,6 +12338,61 @@ class Supervisor:
         out = []
         if self._operator_stop_requested():
             return ["operator control pending - stall review skipped"]
+        if getattr(self, "_active_takeover_pending", False):
+            # ACTIVE mode takeover: interrupt every resting offer once via
+            # the verified cancel+collect primitive (including protected
+            # held-floor/patient asks), freeing the slots for active
+            # re-quoting.  Failures keep the takeover pending for retry.
+            _mode_now = str(getattr(self, "mode", MODE_ACTIVE)
+                            or MODE_ACTIVE).strip().lower()
+            if _mode_now not in ("awake", "active"):
+                return out
+            pending_offers = []
+            for o in offers or []:
+                try:
+                    if self._offer_kind(o) in ("active_buy", "active_sell") \
+                            and o.get("slot") in USABLE_SLOTS:
+                        pending_offers.append(o)
+                except PanicHalt:
+                    raise
+                except Exception:
+                    continue
+            if not pending_offers:
+                self._active_takeover_pending = False
+                return out
+            if self._dry_run:
+                self._active_takeover_pending = False
+                for o in pending_offers:
+                    _px = _int_or_none(o.get("listedPrice"))
+                    out.append(
+                        f"ACTIVE takeover: would interrupt "
+                        f"{self._offer_kind(o)} {o.get('itemName')} "
+                        f"@{_px:,} in slot {o.get('slot')} "
+                        f"(cancel+collect) [dry-run]")
+                return out
+            failed = False
+            for o in pending_offers:
+                if self._operator_stop_requested():
+                    failed = True
+                    out.append("operator control pending - ACTIVE takeover stopped")
+                    break
+                executed, msg = self._cancel_and_collect_offer(
+                    o, reason="ACTIVE takeover", cooldown_hours=0.0)
+                out.append(msg)
+                try:
+                    self._audit_event(
+                        "active_takeover_interrupt",
+                        slot=o.get("slot"), item_id=o.get("itemId"),
+                        item_name=o.get("itemName"),
+                        listed_price=o.get("listedPrice"),
+                        kind=self._offer_kind(o), executed=bool(executed))
+                except Exception:
+                    pass
+                if not executed:
+                    failed = True
+            if not failed:
+                self._active_takeover_pending = False
+            return out
         if not self._auto_cancel_resting_enabled():
             # Resting offers are immutable by default (operator policy,
             # 2026-12-26): leave every active BUYING/SELLING offer

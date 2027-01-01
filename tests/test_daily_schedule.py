@@ -137,12 +137,14 @@ class ScheduleSupervisorTests(unittest.TestCase):
             sup = self._sup(td, now=datetime(2026, 12, 31, 7, 0))
             sup._schedule_tick()
             self.assertEqual(sup.mode, "afk")
+            self.assertFalse(getattr(sup, "_active_takeover_pending", False))
             self.assertIn("schedule_mode_changed", self._events(sup))
             self.assertIsNone(sup._candidates)
             # 10:00 AFK -> ACTIVE
             sup._schedule_clock = lambda: datetime(2026, 12, 31, 10, 0)
             sup._schedule_tick()
             self.assertEqual(sup.mode, "awake")
+            self.assertTrue(sup._active_takeover_pending)
 
     def test_sleep_window_requests_prep_and_prep_pauses(self):
         with tempfile.TemporaryDirectory() as td:
@@ -196,6 +198,59 @@ class ScheduleSupervisorTests(unittest.TestCase):
             self.assertFalse(sup._schedule_sleep_marker_exists())
             self.assertIsNone(sup._sleep_marker_state())
             self.assertTrue(p.exists())
+
+    def test_manual_active_during_scheduled_afk_holds_until_20(self):
+        with tempfile.TemporaryDirectory() as td:
+            sup = self._sup(td, now=datetime(2026, 12, 31, 17, 0))
+            sup._schedule_tick()
+            self.assertEqual(sup.mode, "afk")
+            mp = Path(sup.cfg.debug_dir) / "mode"
+            mp.parent.mkdir(parents=True, exist_ok=True)
+            mp.write_text("active", encoding="utf-8")
+            self.assertTrue(sup._sync_operator_mode())
+            self.assertEqual(sup.mode, "awake")
+            self.assertTrue(sup._active_takeover_pending)
+            self.assertFalse(mp.exists())
+            ov = sup._schedule_read_override()
+            self.assertIsNotNone(ov)
+            self.assertEqual(ov[0], "awake")
+            self.assertEqual(ov[1],
+                             datetime(2026, 12, 31, 20, 0).timestamp())
+            self.assertIn("schedule_operator_override", self._events(sup))
+            # Later schedule ticks hold the operator's ACTIVE mode.
+            sup._schedule_clock = lambda: datetime(2026, 12, 31, 19, 59)
+            self.assertEqual(sup._schedule_tick(), "override")
+            self.assertEqual(sup.mode, "awake")
+            # At the 20:00 boundary the override expires and SLEEP prep starts.
+            sup._schedule_clock = lambda: datetime(2026, 12, 31, 20, 0)
+            self.assertEqual(sup._schedule_tick(), "sleep_requested")
+            self.assertIsNone(sup._schedule_read_override())
+            self.assertTrue(sup._schedule_sleep_marker_exists())
+            self.assertEqual(sup._sleep_marker_state(), "request")
+
+    def test_manual_afk_during_active_window_holds_until_16(self):
+        with tempfile.TemporaryDirectory() as td:
+            sup = self._sup(td, now=datetime(2026, 12, 31, 11, 0))
+            sup._schedule_tick()
+            self.assertEqual(sup.mode, "awake")
+            mp = Path(sup.cfg.debug_dir) / "mode"
+            mp.parent.mkdir(parents=True, exist_ok=True)
+            mp.write_text("afk", encoding="utf-8")
+            self.assertTrue(sup._sync_operator_mode())
+            self.assertEqual(sup.mode, "afk")
+            self.assertFalse(sup._active_takeover_pending)
+            ov = sup._schedule_read_override()
+            self.assertEqual(ov[0], "afk")
+            self.assertEqual(ov[1],
+                             datetime(2026, 12, 31, 16, 0).timestamp())
+            sup._schedule_clock = lambda: datetime(2026, 12, 31, 15, 0)
+            self.assertEqual(sup._schedule_tick(), "override")
+            self.assertEqual(sup.mode, "afk")
+            # At 16:00 the override expires and the normal AFK profile applies.
+            sup._schedule_clock = lambda: datetime(2026, 12, 31, 16, 0)
+            self.assertIsNone(sup._schedule_tick())
+            self.assertIsNone(sup._schedule_read_override())
+            self.assertEqual(sup.mode, "afk")
 
     def test_manual_wake_during_scheduled_sleep_sets_override(self):
         with tempfile.TemporaryDirectory() as td:
