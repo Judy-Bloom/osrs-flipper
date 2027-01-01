@@ -76,6 +76,15 @@ class Config:
     # (operator: log back in within 2 minutes; keep the delay short).
     logout_relogin_min_s: float = 5.0
     logout_relogin_max_s: float = 20.0
+    # ACTIVE mode human-like pause after a cycle with order progress
+    # (placed/collected/cancelled or board change) before the next action:
+    # truncated normal in [min, max] biased to mean 4s (operator request
+    # 2026-12-31), replacing the old ~0.4s immediate post-progress settle.
+    # Set max 0 to disable.
+    active_post_action_delay_min_s: float = 0.0
+    active_post_action_delay_max_s: float = 10.0
+    active_post_action_delay_mean_s: float = 4.0
+    active_post_action_delay_sigma_s: float = 2.0
 
     # Market / account mode (2026-12-29): "main" = main-game F2P account
     # (F2P items only, 2% tax); "hardcore" = Hardcore Worlds members
@@ -261,7 +270,7 @@ class Config:
     # -- Capital / exposure caps ----------------------------------------
     per_item_cap_frac: float = 0.25        # of equity, per item
     per_item_cap_gp: int = 1_000_000  # halved 2M->1M (entry-care); NOT max_item_price (unit-price filter)
-    exposure_frac_awake: float = 0.50      # total open exposure / equity
+    exposure_frac_awake: float = 0.10      # total open exposure / equity (2027-01-01 owner: 10%)
     exposure_frac_sleep: float = 0.40
     min_cash_buffer_gp: int = 100_000      # floor for min_buffer_for_equity
     cash_buffer_frac: float = 0.05         # of equity
@@ -589,6 +598,15 @@ class Config:
         _lr_max = float(self.logout_relogin_max_s)
         req(0.0 <= _lr_min <= _lr_max <= 120.0,
             "logout_relogin_min_s/max_s must satisfy 0 <= min <= max <= 120")
+        _ap_min = float(self.active_post_action_delay_min_s)
+        _ap_max = float(self.active_post_action_delay_max_s)
+        _ap_mean = float(self.active_post_action_delay_mean_s)
+        _ap_sigma = float(self.active_post_action_delay_sigma_s)
+        req(0.0 <= _ap_min <= _ap_mean <= _ap_max,
+            "active_post_action_delay_min_s/mean_s/max_s must satisfy "
+            "0 <= min <= mean <= max")
+        req(_ap_sigma > 0.0,
+            "active_post_action_delay_sigma_s must be positive")
         req(self.min_margin_gp > 0, "min_margin_gp must be positive")
         req(self.min_margin_pct > 0, "min_margin_pct must be positive")
         req(self.min_hourly_volume >= 0, "min_hourly_volume must be non-negative")

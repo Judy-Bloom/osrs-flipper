@@ -264,6 +264,8 @@ class PreBuyGuardTests(GeSafetyBase):
         inv = {"27": {"slot": 27, "id": 995, "quantity": 1_000_000, "price": 1},
                "0": {"slot": 0, "id": 999, "quantity": 10_000, "price": 300}}
         client = self._client_with_bridge(bridge_state(coins=1_000_000, inv_items=inv))
+        # Isolate the cash-buffer guard from the 10% exposure cap.
+        client.cfg.exposure_frac_awake = 1.0
         ok_low, _ = client.pre_buy_confirm_check(750, 1000, ITEM, 0)   # 750k <= 800k
         ok_high, why_high = client.pre_buy_confirm_check(850, 1000, ITEM, 0)  # 850k > 800k
         self.assertTrue(ok_low)
@@ -273,10 +275,10 @@ class PreBuyGuardTests(GeSafetyBase):
     def test_per_item_cap_1m_binds_at_preconfirm(self):
         from flipper import plugin_state as _ps
         _ps.configure_bridge_account(None, None)  # order-independent pins
-        # Equity 14M: per-item cap = min(25%*I, 1M) = 1M (entry-care
-        # default).  A 1.5M order passes cash/buffer/exposure but the
-        # per-item cap refuses Confirm.
-        client = self._client_with_bridge(bridge_state(coins=14_000_000))
+        # Equity 25M: per-item cap = min(25%*I, 1M) = 1M (entry-care
+        # default).  A 1.5M order passes cash/buffer/exposure (10% = 2.5M)
+        # but the per-item cap refuses Confirm.
+        client = self._client_with_bridge(bridge_state(coins=25_000_000))
         ok, why = client.pre_buy_confirm_check(1500, 1000, ITEM, 0)
         self.assertFalse(ok)
         self.assertIn("per-item exposure", why)
@@ -375,19 +377,20 @@ class PreBuyGuardTests(GeSafetyBase):
         self.assertTrue(client2.pre_buy_confirm_check(
             1500, 1000, ITEM, 0, mode="sleep")[0])
 
-    def test_sleep_exposure_cap_tighter_than_awake(self):
-        # equity 6.2M (1M coins + 3M inv + 2.2M reserved); new order 400k:
-        # awake exposure 2.6M <= 3.1M pass, sleep 2.6M > 2.48M refuse.
+    def test_awake_exposure_cap_10pct_tighter_than_afk_sleep(self):
+        # equity 6.2M (1M coins + 3M inv + 2.2M reserved); new order 200k:
+        # total 2.4M exceeds awake 10% (0.62M) but clears AFK 45% (2.79M)
+        # and SLEEP 40% (2.48M).
         inv = {"27": {"slot": 27, "id": 995, "quantity": 1_000_000, "price": 1},
                "0": {"slot": 0, "id": 999, "quantity": 10_000, "price": 300}}
         state = bridge_state(
             coins=1_000_000, inv_items=inv,
             offers={1: buying_offer(1, item_id=999, price=100, qty=22000, remaining=22000)})
         client = self._client_with_bridge(state, limit=100_000)
-        self.assertTrue(client.pre_buy_confirm_check(4000, 100, ITEM, 0, mode="awake")[0])
-        self.assertTrue(client.pre_buy_confirm_check(4000, 100, ITEM, 0, mode="afk")[0])
-        self.assertTrue(client.pre_buy_confirm_check(4000, 100, ITEM, 0, mode="active")[0])
-        self.assertFalse(client.pre_buy_confirm_check(4000, 100, ITEM, 0, mode="sleep")[0])
+        self.assertFalse(client.pre_buy_confirm_check(2000, 100, ITEM, 0, mode="awake")[0])
+        self.assertFalse(client.pre_buy_confirm_check(2000, 100, ITEM, 0, mode="active")[0])
+        self.assertTrue(client.pre_buy_confirm_check(2000, 100, ITEM, 0, mode="afk")[0])
+        self.assertTrue(client.pre_buy_confirm_check(2000, 100, ITEM, 0, mode="sleep")[0])
 
     def test_before_buy_confirm_hook_flexible_and_fail_closed(self):
         client = self._client_with_bridge(bridge_state())

@@ -62,6 +62,7 @@ class AfkConfigEconomicsTests(unittest.TestCase):
         self.assertEqual(cfg.afk_check_min_s, 1800.0)
         self.assertEqual(cfg.afk_check_max_s, 3600.0)
         self.assertEqual(cfg.min_margin_pct_afk, 3.5)
+        self.assertEqual(cfg.exposure_frac_awake, 0.10)
         self.assertEqual(cfg.exposure_frac_afk, 0.45)
         self.assertEqual(cfg.fill_horizon_afk_h, 2.0)
         self.assertEqual(cfg.afk_max_stall_age_s, 14400.0)
@@ -509,7 +510,7 @@ class SupervisorModeSwitchTests(unittest.TestCase):
             self.assertEqual(sup._fresh_max_age_s(), 3600.0)
             self.assertEqual(sup._max_stall_age_s("active_buy"), 1800.0)
             self.assertEqual(sup._stall_warn_s(), 600)
-            self.assertAlmostEqual(sup._exposure_frac(), 0.50)
+            self.assertAlmostEqual(sup._exposure_frac(), 0.10)
 
             sup.mode = "afk"
             self.assertEqual(sup._policy_margin(10_000), 350)

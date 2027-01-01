@@ -24,7 +24,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from flipper import ge as ge_mod  # noqa: E402
 from flipper.config import Config  # noqa: E402
-from flipper.humanize import TimingProfile, truncated_lognormal  # noqa: E402
+from flipper.humanize import (  # noqa: E402
+    TimingProfile, truncated_lognormal, truncated_normal,
+)
 from flipper.input_controller import InputController, PanicHalt  # noqa: E402
 from flipper.ledger import _event_ms  # noqa: E402
 from flipper.ocr import confusable_name_match  # noqa: E402
@@ -139,6 +141,24 @@ class HumanizationTests(unittest.TestCase):
         self.assertEqual(truncated_lognormal(0.1, lo=0.2, hi=0.2, rng=rng), 0.2)
         self.assertEqual(truncated_lognormal(0, rng=rng), 0.0)
 
+    def test_truncated_normal_bounds_bias_and_edges(self):
+        rng = random.Random(11)
+        xs = [truncated_normal(4.0, 2.0, 0.0, 10.0, rng=rng)
+              for _ in range(4000)]
+        self.assertTrue(all(0.0 <= x <= 10.0 for x in xs))
+        mean = sum(xs) / len(xs)
+        self.assertGreater(mean, 3.7)
+        self.assertLess(mean, 4.3)
+        near = sum(1 for x in xs if 2.0 <= x <= 6.0)
+        self.assertGreater(near / len(xs), 0.65)
+        # Degenerate edges return a finite in-range value.
+        self.assertEqual(truncated_normal(4.0, 2.0, 0.0, 0.0, rng=rng), 0.0)
+        high = truncated_normal(99.0, 2.0, 0.0, 10.0, rng=rng)
+        self.assertGreaterEqual(high, 1.0)
+        self.assertLessEqual(high, 10.0)
+        self.assertGreater(truncated_normal(99.0, 0.5, 0.0, 10.0, rng=rng), 5.0)
+        self.assertEqual(truncated_normal(4.0, 0.0, 0.0, 10.0, rng=rng), 4.0)
+
     def test_profile_tempo_and_settle_floor(self):
         tp = TimingProfile(rng=random.Random(3), tempo_sigma=0.2)
         self.assertGreaterEqual(tp.tempo, 0.90)
@@ -216,12 +236,21 @@ class HumanizationTests(unittest.TestCase):
         self.assertLessEqual(cfg.humanize_micro_pause_prob, 0.005)
         self.assertLessEqual(cfg.logout_relogin_max_s, 120.0)
         self.assertLessEqual(cfg.logout_relogin_max_s, 20.0)
+        self.assertEqual(cfg.active_post_action_delay_min_s, 0.0)
+        self.assertEqual(cfg.active_post_action_delay_max_s, 10.0)
+        self.assertEqual(cfg.active_post_action_delay_mean_s, 4.0)
+        self.assertEqual(cfg.active_post_action_delay_sigma_s, 2.0)
         for kw in ({"logout_relogin_min_s": 30.0,
                     "logout_relogin_max_s": 10.0},
                    {"logout_relogin_max_s": 121.0},
                    {"logout_relogin_min_s": -1.0},
                    {"humanize_tempo_sigma": 0.6},
-                   {"humanize_micro_pause_prob": 0.5}):
+                   {"humanize_micro_pause_prob": 0.5},
+                   {"active_post_action_delay_mean_s": 11.0},
+                   {"active_post_action_delay_min_s": -1.0},
+                   {"active_post_action_delay_max_s": 5.0,
+                    "active_post_action_delay_mean_s": 6.0},
+                   {"active_post_action_delay_sigma_s": 0.0}):
             with self.subTest(kw=kw):
                 with self.assertRaises(ValueError):
                     Config(**kw)

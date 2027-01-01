@@ -557,8 +557,8 @@ class SupervisorSafetyTest(unittest.TestCase):
         self.assertTrue(any("bought" in a for a in out), out)
         buy = sup.client.find("setup_buy_offer")[0]
         # pre-login qty would be 10000; fresh equity 200k: cash cap
-        # (200k-100k)//100=1000, per-item cap min(25%*200k,2M)//100=500 binds
-        self.assertEqual(buy["args"][1], 500)
+        # (200k-100k)//100=1000, awake 10% exposure cap 20k//100=200 binds
+        self.assertEqual(buy["args"][1], 200)
 
     def test_cycle_rereads_board_after_stall_phase(self):
         sup = self.make_sup(dry=False, candidates=[cand(qty=1000, margin=90)])
@@ -653,19 +653,19 @@ class SupervisorSafetyTest(unittest.TestCase):
         self.assertEqual(len(sup.client.find("setup_buy_offer")), 0)
 
     def test_exposure_cap_limits_quantity(self):
-        # other active buy reserves 1000x100=100k; equity 300k, awake cap 50%
+        # other active buy reserves 100x100=10k; equity 400k, awake cap 10%
         self.set_offer(0, offer(0, "BUYING", item_id=9999, name="Other",
-                                listed=100, total=1000, completed=0, remaining=1000))
-        self.set_coins(300_000)
+                                listed=100, total=100, completed=0, remaining=100))
+        self.set_coins(390_000)
         sup = self.make_sup(dry=False, candidates=[cand(buy=100, qty=10000, margin=100)])
         sup.client.buy_mutation = self.buy_mutation()
-        out = sup._place_buys(sup._offers(self.state), 300_000, state=self.state)
+        out = sup._place_buys(sup._offers(self.state), 390_000, state=self.state)
         buys = sup.client.find("setup_buy_offer")
         self.assertEqual(len(buys), 1)
-        # equity = 300k coins + 100k reserved = 400k; exposure left
-        # = .5*400k - 100k committed = 100k -> 1000 units (per-item
-        # cap min(25%*400k, 2M) = 100k also binds at 1000)
-        self.assertEqual(buys[0]["args"][1], 1000)
+        # equity = 390k coins + 10k reserved = 400k; exposure left
+        # = .10*400k - 10k committed = 30k -> 300 units (per-item
+        # cap min(25%*400k, 2M) = 100k does not bind)
+        self.assertEqual(buys[0]["args"][1], 300)
 
     def test_before_buy_confirm_hook_gates(self):
         sup = self.make_sup(dry=False, candidates=[])

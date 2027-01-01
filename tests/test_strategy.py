@@ -173,16 +173,17 @@ class TestRankGuards(unittest.TestCase):
         c = results[0]
         self.assertEqual((c.buy_price, c.sell_price), (501, 564))
         self.assertEqual(c.margin, 52)
-        # fill_horizon_awake_h=1.0: Q_vol=500, cash cap 250k//501=499 binds,
-        # then human-friendly buy sizing rounds down to 490.
-        self.assertEqual(c.achievable_qty, 490)
-        self.assertEqual(c.projected_profit_gp, 490 * 52)
-        self.assertEqual(c.cycle_profit, 490 * 52)
-        self.assertAlmostEqual(c.eta_buy_h, 490 / 500)
-        self.assertAlmostEqual(c.eta_sell_h, 490 / 500)
-        self.assertAlmostEqual(c.cycle_eta_h, 490 / 500 + 490 / 500 + 0.08)
+        # fill_horizon_awake_h=1.0: Q_vol=500, awake 10% exposure cap
+        # 100k//501=199 binds, then human-friendly buy sizing rounds down
+        # to 190.
+        self.assertEqual(c.achievable_qty, 190)
+        self.assertEqual(c.projected_profit_gp, 190 * 52)
+        self.assertEqual(c.cycle_profit, 190 * 52)
+        self.assertAlmostEqual(c.eta_buy_h, 190 / 500)
+        self.assertAlmostEqual(c.eta_sell_h, 190 / 500)
+        self.assertAlmostEqual(c.cycle_eta_h, 190 / 500 + 190 / 500 + 0.08)
         self.assertAlmostEqual(c.profit_per_slot_hour_gp,
-                               (490 * 52) / (490 / 500 + 490 / 500 + 0.08))
+                               (190 * 52) / (190 / 500 + 190 / 500 + 0.08))
         self.assertAlmostEqual(c.e_gph, c.profit_per_slot_hour_gp)
         self.assertGreater(c.e_roi_h, 0.0025)
         self.assertEqual((c.horizon, c.mode, c.stage), ("day", "awake", 3))
@@ -331,39 +332,41 @@ class TestRankSizing(unittest.TestCase):
         return make_bucket(**kw)
 
     def test_qvol_caps_quantity(self):
-        # Equity 4M: cash allows floor(1M/5,001)=199; Q_vol with
-        # fill_horizon_awake_h=1.0 is 1.0h*0.25*800 = 200 (cash binds).
-        # Human-friendly buy sizing rounds 199 down to 190.
+        # Equity 4M: awake 10% exposure cap 400k -> floor(400k/5,001)=79;
+        # Q_vol with fill_horizon_awake_h=1.0 is 1.0h*0.25*800 = 200.
+        # Human-friendly buy sizing picks repeated-digit 77.
         got = run_rank(mapping=make_mapping(value=5600),
                        latest=make_latest(high=5650, low=5000),
                        one_hour=self.big_price(), equity=4_000_000)
         self.assertEqual(len(got), 1)
-        self.assertEqual(got[0].achievable_qty, 190)
+        self.assertEqual(got[0].achievable_qty, 77)
 
     def test_equity_per_item_cap_shrinks_quantity(self):
         default = run_rank()
-        self.assertEqual(default[0].achievable_qty, 490)
-        # I=240k -> per-item cap 60k -> floor(60000/501)=119 < Q_vol 500;
-        # nice rounding picks repeated-digit 111.
+        self.assertEqual(default[0].achievable_qty, 190)
+        # I=240k -> awake exposure 24k < per-item 60k ->
+        # floor(24000/501)=47; nice rounding picks 45.
         shrunk = run_rank(equity=240_000)
         self.assertEqual(len(shrunk), 1)
-        self.assertEqual(shrunk[0].achievable_qty, 111)
+        self.assertEqual(shrunk[0].achievable_qty, 45)
 
     def test_none_cash_falls_back_to_cfg_capital_not_infinite(self):
         cfg = Config()
         cfg.capital_gp = 240_000
         got = run_rank(cfg=cfg, inventory_cash=None, equity=None)
         self.assertEqual(len(got), 1)
-        self.assertEqual(got[0].achievable_qty, 111)  # cfg capital cap binds
+        self.assertEqual(got[0].achievable_qty, 45)  # cfg capital cap binds
         # Explicit zero equity is never infinite cash.
         self.assertEqual(run_rank(equity=0), [])
 
     def test_committed_gp_reduces_exposure(self):
-        # Exposure 50%*1M=500k; committed 440k leaves 60k -> qty 119
-        # capped, nice-rounded to repeated-digit 111.
-        got = run_rank(committed_gp=440_000)
+        # Awake exposure 10%*1M=100k; committed 60k leaves 40k ->
+        # floor(40000/501)=79, nice-rounded to repeated-digit 77.
+        got = run_rank(committed_gp=60_000)
         self.assertEqual(len(got), 1)
-        self.assertEqual(got[0].achievable_qty, 111)
+        self.assertEqual(got[0].achievable_qty, 77)
+        # Committed above the whole 10% cap leaves no fresh buy budget.
+        self.assertEqual(run_rank(committed_gp=440_000), [])
 
     def test_sleep_mode_candidate(self):
         got = run_rank(mode="sleep")
@@ -416,7 +419,7 @@ class TestRankSizing(unittest.TestCase):
         got = run_rank(mapping=mapping, latest=latest, one_hour=bucket,
                        ledger=RealLikeLedger(), equity=4_000_000)
         self.assertEqual(len(got), 1)
-        self.assertEqual(got[0].achievable_qty, 190)  # cash cap rounded nice, NOT stage-0 cap 1
+        self.assertEqual(got[0].achievable_qty, 77)  # 10% exposure cap rounded nice, NOT stage-0 cap 1
         self.assertEqual(got[0].stage, 3)
         # Sleep is likewise not blocked by ledger.stage_for alone.
         got_sleep = run_rank(mapping=mapping, latest=latest, one_hour=bucket,

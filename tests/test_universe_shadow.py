@@ -31,11 +31,12 @@ MEMBERS_ID = 7777
 def make_cfg():
     cfg = Config()
     # Legacy fixture tuning (same as test_strategy.run_rank): isolate the
-    # core-partition behaviour from unrelated freshness guards.
+    # core-partition behaviour from unrelated freshness/order-value guards.
     cfg.entry_five_min_sell_guard = False
     cfg.placement_max_age_h = 6.0
     cfg.min_profit_per_slot_hour_gp = 1000.0
     cfg.min_e_roi_h = 0.0025
+    cfg.min_order_value_gp = 0
     return cfg
 
 

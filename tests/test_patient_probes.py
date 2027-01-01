@@ -145,7 +145,7 @@ class PatientBidTests(_Fixture, unittest.TestCase):
         actions = sup._place_patient_bids(
             state=self.state, offers=sup._offers(self.state), coins=2_000_000)
         self.assertEqual(len(actions), 1, actions)
-        self.assertIn("patient bid 250x Patient item @1,940", actions[0])
+        self.assertIn("patient bid 100x Patient item @1,940", actions[0])
         self.assertEqual(Supervisor._with_because(actions[0]).count("because"), 1)
         placed_at = self.state["grandExchange"]["offers"]["0"]["placedAt"]
         plan = sup.ledger.get_slot_plan(sup.account, 0, placed_at)

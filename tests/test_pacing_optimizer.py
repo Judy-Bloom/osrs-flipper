@@ -351,8 +351,35 @@ class ProgressAndRunTests(unittest.TestCase):
         outs = iter([["slot 0: bought 10x Bones @44 — because: rank #1"],
                      ["slot 0: no candidate clears cash/floor (pool=0)"]])
         sup = self._run_sup(lambda: next(outs))
+        sup._sample_active_post_action_delay = lambda: 4.25
         sup.run(iterations=2)
-        self.assertEqual(sup.slept, [0.4])  # settle after action, none after last
+        # ACTIVE post-order pause (truncated normal 0-10s biased to 4s)
+        # after progress, none after the last iteration.
+        self.assertEqual(sup.slept, [4.25])
+
+    def test_active_post_action_delay_uses_truncated_normal_defaults(self):
+        sup = self._run_sup(lambda: [])
+        sup.cfg = Config()
+        self.assertEqual(sup._active_post_action_delay_bounds(),
+                         (0.0, 10.0, 4.0, 2.0))
+        xs = [sup._sample_active_post_action_delay() for _ in range(4000)]
+        self.assertTrue(all(0.0 <= x <= 10.0 for x in xs))
+        mean = sum(xs) / len(xs)
+        self.assertGreater(mean, 3.6)
+        self.assertLess(mean, 4.4)
+        # Disabled via max=0 -> immediate.
+        sup.cfg = Config(active_post_action_delay_max_s=0.0,
+                         active_post_action_delay_mean_s=0.0)
+        self.assertEqual(sup._sample_active_post_action_delay(), 0.0)
+
+    def test_sleep_mode_keeps_tiny_settle_after_progress(self):
+        outs = iter([["slot 0: bought 10x Bones @44 — because: rank #1"],
+                     ["slot 0: no candidate clears cash/floor (pool=0)"]])
+        sup = self._run_sup(lambda: next(outs))
+        sup.mode = "sleep"
+        sup._sample_active_post_action_delay = lambda: 9.9
+        sup.run(iterations=2)
+        self.assertEqual(sup.slept, [0.4])
 
     def test_run_no_progress_uses_next_poll(self):
         sup = self._run_sup(lambda: ["slot 0: no candidate clears cash/floor (pool=0)"])

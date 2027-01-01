@@ -1400,6 +1400,42 @@ class Supervisor:
             pass
         return float(base)
 
+    def _active_post_action_delay_bounds(self):
+        """(lo, hi, mean, sigma) for the ACTIVE post-progress pause.
+
+        Truncated normal in [min, max] biased to mean (defaults 0/10/4/2s);
+        malformed/missing config falls back to the operator defaults."""
+        cfg = getattr(self, "cfg", None)
+        try:
+            lo = max(0.0, float(getattr(
+                cfg, "active_post_action_delay_min_s", 0.0)))
+            hi = max(lo, float(getattr(
+                cfg, "active_post_action_delay_max_s", 10.0)))
+            mean = float(getattr(
+                cfg, "active_post_action_delay_mean_s", 4.0))
+            sigma = abs(float(getattr(
+                cfg, "active_post_action_delay_sigma_s", 2.0)))
+        except (TypeError, ValueError):
+            lo, hi, mean, sigma = 0.0, 10.0, 4.0, 2.0
+        if not (math.isfinite(lo) and math.isfinite(hi)
+                and math.isfinite(mean) and math.isfinite(sigma)):
+            lo, hi, mean, sigma = 0.0, 10.0, 4.0, 2.0
+        mean = min(hi, max(lo, mean))
+        return lo, hi, mean, sigma
+
+    def _sample_active_post_action_delay(self) -> float:
+        """ACTIVE mode pause after order progress before the next action:
+        truncated normal in [min, max] biased to 4s (never negative)."""
+        lo, hi, mean, sigma = self._active_post_action_delay_bounds()
+        if hi <= 0.0:
+            return 0.0
+        if hi <= lo:
+            return lo
+        if sigma <= 0.0:
+            return min(hi, max(lo, mean))
+        from .humanize import truncated_normal
+        return float(truncated_normal(mean, sigma, lo, hi, rng=random))
+
     def _logout_relogin_delay_bounds(self) -> tuple[float, float]:
         cfg = getattr(self, "cfg", None)
         try:
@@ -2428,7 +2464,7 @@ class Supervisor:
         elif mode in ("afk", "away", "idle"):
             name, default = "exposure_frac_afk", 0.45
         else:
-            name, default = "exposure_frac_awake", 0.50
+            name, default = "exposure_frac_awake", 0.10
         try:
             val = float(getattr(cfg, name, default))
             return val if val > 0 else default
@@ -14265,14 +14301,21 @@ class Supervisor:
                             and not getattr(self, "_poll_explicit", False)
                             and self._cycle_made_progress(_cycle_actions)):
                         # Real progress (placed/collected/cancelled or
-                        # board changed): tiny settle then act on the
-                        # next slot/fill immediately, not after 3-10s.
-                        _tp = self._timing_profile()
-                        if _tp is not None:
-                            self._interruptible_sleep(_tp.interval(
-                                0.42, sigma=0.12, lo=0.36, hi=0.50))
+                        # board changed).  ACTIVE waits a human-like
+                        # truncated-normal pause biased to 4s (0-10s)
+                        # before springing into the next action after
+                        # an order finishes.  SLEEP keeps the tiny
+                        # settle; AFK is handled above.
+                        if getattr(self, "mode", MODE_ACTIVE) == MODE_ACTIVE:
+                            self._interruptible_sleep(
+                                self._sample_active_post_action_delay())
                         else:
-                            self._interruptible_sleep(0.4)
+                            _tp = self._timing_profile()
+                            if _tp is not None:
+                                self._interruptible_sleep(_tp.interval(
+                                    0.42, sigma=0.12, lo=0.36, hi=0.50))
+                            else:
+                                self._interruptible_sleep(0.4)
                     else:
                         self._inter_cycle_wait()
         except KeyboardInterrupt:

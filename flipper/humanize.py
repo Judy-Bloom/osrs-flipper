@@ -86,6 +86,50 @@ def truncated_lognormal(median: float, sigma: float = 0.35,
     return _clamp(x, lo_v, hi_v)
 
 
+def truncated_normal(mean: float, sigma: float = 2.0, lo: float = 0.0,
+                     hi: float = 10.0, rng=None) -> float:
+    """One bounded normal sample in ``[lo, hi]``.
+
+    Rejection-sampled into the bounds with a clamped fallback after
+    ``_MAX_REJECTS`` draws, so callers always get a finite value in range.
+    ``random`` module or a Random instance may be supplied as ``rng``.
+    """
+    try:
+        lo_v = max(0.0, float(lo or 0.0))
+        hi_v = max(lo_v, float(hi))
+    except (TypeError, ValueError):
+        lo_v, hi_v = 0.0, 10.0
+    try:
+        mu = float(mean)
+    except (TypeError, ValueError):
+        mu = (lo_v + hi_v) / 2.0
+    if not math.isfinite(mu):
+        mu = (lo_v + hi_v) / 2.0
+    mu = _clamp(mu, lo_v, hi_v)
+    try:
+        sig = abs(float(sigma or 0.0))
+    except (TypeError, ValueError):
+        sig = 0.0
+    if not math.isfinite(sig):
+        sig = 0.0
+    if hi_v <= lo_v or sig <= 1e-9:
+        return mu
+    source = rng if rng is not None else random
+    gauss = getattr(source, "gauss", None)
+    try:
+        for _ in range(_MAX_REJECTS):
+            x = float(gauss(mu, sig))
+            if lo_v <= x <= hi_v:
+                return x
+    except Exception:
+        pass
+    try:
+        x = float(gauss(mu, sig))
+    except Exception:
+        x = mu
+    return _clamp(x, lo_v, hi_v)
+
+
 class TimingProfile:
     """Per-process humanized timing profile with a slow/fast session tempo."""
 

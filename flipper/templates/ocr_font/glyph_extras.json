@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "notes": "Additive glyph variants harvested programmatically from labeled real live frames (not hand-edited). 2026-12-26: lowercase 'u' from Air rune setup-name frame setup_name_refused_buy_20261226T133344_24018.png (runs[4]) and Rune platelegs query frame search_query_mismatch_20261226T133752_72572.png (runs[1]). Both were misread as 'o' by the base pack/WinRT due to the narrow OSRS 'u' glyph. 2026-12-28: blue search-query variants for missing/misread chars J O S W g l w y harvested from 38 retained search_query_mismatch frames whose expected typed text was verified from ui-transitions.log (Oak logs, Willow logs, Energy potion(4), Strength potion(4), Mithril platelegs, Adamant platelegs, Jug of water, Ruby ring); before this, uppercase O/S/W/J were absent from the glyph pack and blue-mask l/g/y/w variants tied or lost to t/B/A/u, causing false search_query_mismatch refusals on correctly typed queries. 2026-12-28 late: setup-name lowercase 'f' variant harvested from 8 retained Jug of water setup_name_refused frames (setup_name_refused_buy_20261227T1834*/1835*/1851*/1852* and 20261228T1416*/1417*; all share the exact same 20x10 'f' glyph). Before this, the base 'f' form scored below '(' on the live setup line (0.753 < 0.80), glyph setup-name read returned None, and external OCR read 'JU9 of water', refusing every Jug of water Confirm attempt.",
+  "notes": "Additive glyph variants harvested programmatically from labeled real live frames (not hand-edited). 2026-12-26: lowercase 'u' from Air rune setup-name frame setup_name_refused_buy_20261226T133344_24018.png (runs[4]) and Rune platelegs query frame search_query_mismatch_20261226T133752_72572.png (runs[1]). Both were misread as 'o' by the base pack/WinRT due to the narrow OSRS 'u' glyph. 2026-12-28: blue search-query variants for missing/misread chars J O S W g l w y harvested from 38 retained search_query_mismatch frames whose expected typed text was verified from ui-transitions.log (Oak logs, Willow logs, Energy potion(4), Strength potion(4), Mithril platelegs, Adamant platelegs, Jug of water, Ruby ring); before this, uppercase O/S/W/J were absent from the glyph pack and blue-mask l/g/y/w variants tied or lost to t/B/A/u, causing false search_query_mismatch refusals on correctly typed queries. 2026-12-28 late: setup-name lowercase 'f' variant harvested from 8 retained Jug of water setup_name_refused frames (setup_name_refused_buy_20261227T1834*/1835*/1851*/1852* and 20261228T1416*/1417*; all share the exact same 20x10 'f' glyph). Before this, the base 'f' form scored below '(' on the live setup line (0.753 < 0.80), glyph setup-name read returned None, and external OCR read 'JU9 of water', refusing every Jug of water Confirm attempt. 2026-12-31: blue search-query capital 'R' variant harvested from Rune warhammer query frames search_query_mismatch_20261231T233126_86899.png and search_query_mismatch_20261231T233135_95720.png (run0, both identical 18x10). Before this, the narrow blue-mask 'R' lost to lowercase 'p' (0.778 vs 0.816), reading 'pune warhammer'; the WinRT cross-check also missed all eight recipes ('Rune werhemmer'/'Rune warhommer'), so every Rune warhammer attempt was refused as search_query_mismatch and retried.",
   "sources": [
     "flipper/debug/failures/setup_name_refused_buy_20261226T133344_24018.png",
     "flipper/debug/failures/search_query_mismatch_20261226T133752_72572.png",
@@ -49,7 +49,9 @@
     "flipper/debug/failures/setup_name_refused_buy_20261227T185147_07309.png",
     "flipper/debug/failures/setup_name_refused_buy_20261227T185204_24174.png",
     "flipper/debug/failures/setup_name_refused_buy_20261228T141656_16816.png",
-    "flipper/debug/failures/setup_name_refused_buy_20261228T141709_29986.png"
+    "flipper/debug/failures/setup_name_refused_buy_20261228T141709_29986.png",
+    "flipper/debug/failures/search_query_mismatch_20261231T233126_86899.png",
+    "flipper/debug/failures/search_query_mismatch_20261231T233135_95720.png"
   ],
   "glyphs": {
     "u": [
@@ -366,6 +368,28 @@
         "0111000000",
         "1110000000",
         "1000000000"
+      ]
+    ],
+    "R": [
+      [
+        "1111111100",
+        "1111111110",
+        "1111001111",
+        "1110000111",
+        "1110000111",
+        "1110000111",
+        "1110000111",
+        "1110001110",
+        "1110011100",
+        "1111111000",
+        "1111111000",
+        "1111111000",
+        "1111111000",
+        "1110011110",
+        "1110001111",
+        "1110000111",
+        "1110000111",
+        "1110000111"
       ]
     ]
   }

@@ -6543,7 +6543,7 @@ class GEClient:
                            f"cap {per_item_cap:,}gp (per-item cap, equity={equity:,})")
         exposure_frac = float(getattr(
             self.cfg, f"exposure_frac_{buy_mode}",
-            0.40 if sleep_mode else (0.45 if buy_mode == "afk" else 0.50)))
+            0.40 if sleep_mode else (0.45 if buy_mode == "afk" else 0.10)))
         if reserved_gp + total > exposure_frac * equity:
             return False, (f"total buy exposure {reserved_gp + total:,}gp exceeds "
                            f"{exposure_frac:.0%} of equity {equity:,}")

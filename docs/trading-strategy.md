@@ -553,7 +553,7 @@ Capital caps (all relative to `I`, re-measured each session/collection):
 
 ```text
 per_item_cap = min(0.25 * I, 1_000_000)   # awake/AFK; sleep uses 4_000_000
-exposure_cap = 0.50 * I   # awake committed capital; sleep uses 0.40 * I
+exposure_cap = 0.10 * I   # awake committed capital (2027-01-01 owner); sleep uses 0.40 * I
 ```
 
 Order quantity:
@@ -1141,7 +1141,7 @@ max_drop_vs_recent_avg_h_pct = 0.0   # falling-high guard vs bucket avg_high; 0=
 max_item_price = 2_000_000        # unit-price filter only; NOT the per-order cap below
 per_item_cap_frac = 0.25; per_item_cap_gp = 1_000_000
 sleep_per_item_cap_gp = 4_000_000; sleep_buy_limit_windows = 3
-exposure_frac_awake = 0.50; exposure_frac_sleep = 0.40
+exposure_frac_awake = 0.10; exposure_frac_sleep = 0.40
 min_cash_buffer_gp = 100_000; cash_buffer_frac = 0.05
 share_join = 0.10; share_penny_awake = 0.25; share_penny_sleep = 0.25
 sleep_queue_share = 0.25
@@ -1730,7 +1730,7 @@ and analytics compatibility (`active`/`awake`/`day` alias awake;
 
 - **ACTIVE (awake, default):** existing behaviour unchanged - adaptive
   3s/10s cycle poll (wakes on Bridge board/fill/coin changes), active
-  slot rotation/stall turnover, awake margin 2.5%, 50% exposure, 1h fill
+  slot rotation/stall turnover, awake margin floor per §36 (2.0% since 2026-12-30), 10% awake exposure (2027-01-01 owner), 1h fill
   horizon, 5m guards/freshness.
 - **AFK (`mode="afk"`):** sparse operator cadence + slightly longer-term
   trades. After each cycle the daemon sleeps one randomized interval in
@@ -2923,3 +2923,38 @@ unchanged):
   verification settles ~0.2s x3 on a fresh frame before any retype.
   Offline tests: `tests/test_flip_pipeline_robustness.py`. Not
   live-proven; the supervised live canary gate still applies.
+
+
+## 42. 2026-12-31 - ACTIVE mode post-order pause (human-like timing)
+
+After a cycle with order progress (placement/collection/cancellation or a
+Bridge board change — "an order finishes"), ACTIVE mode now waits a
+truncated-normal pause in `[0, 10]` seconds biased to **4 s** (configurable
+`active_post_action_delay_min_s=0`, `max_s=10`, `mean_s=4`,
+`sigma_s=2`; `max_s=0` disables) before starting the next action, instead
+of the previous ~0.4 s immediate settle. Sampling is bounded/rejection
+based (`humanize.truncated_normal`) and runs through the normal
+interruptible sleep so F9/panic still cancels every slice. Non-progress
+cycles keep the adaptive 3s/10s poll with board-change wake; AFK and
+SLEEP waits are unchanged; explicit `--poll-seconds` still overrides.
+Offline-tested in `tests/test_pacing_optimizer.py` and
+`tests/test_live_fixes_20261229.py`.
+
+
+## 43. 2027-01-01 - Awake exposure 10% + Rune warhammer blue-R query OCR
+
+- **ACTIVE exposure cap lowered to 10% of equity** (`exposure_frac_awake`
+  0.50 -> 0.10) per owner instruction. Applied consistently in
+  `strategy.rank`, supervisor `_exposure_frac` and the GE pre-Confirm
+  exposure check; AFK (0.45) and SLEEP (0.40) mode caps are unchanged.
+  At ~16M equity the three-active-slot total buy exposure is now ~1.6M
+  (previously ~8M); per-item cap and cash/other guards are unchanged.
+- **Rune warhammer query OCR fix:** the blue search-query readback
+  matched narrow capital `R` as lowercase `p` (`pune warhammer`; R 0.778
+  vs p 0.816) and WinRT read `Rune werhemmer`/`Rune warhommer` on all
+  eight recipes, causing repeated `search_query_mismatch` refusals and
+  retries. Added the programmatically harvested blue-query `R` variant
+  from the two identical retained live frames to `glyph_extras.json`
+  (same additive-extras pattern as prior O/S/W/J/u/f fixes); both live
+  frames now readback exact `Rune warhammer`. Regression tests:
+  `tests/test_rune_warhammer_query_ocr.py`.

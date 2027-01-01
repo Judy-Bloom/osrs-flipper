@@ -338,6 +338,7 @@ class StrategyFixTest(unittest.TestCase):
         cfg.entry_five_min_sell_guard = False  # explicit legacy fixture
         cfg.placement_max_age_h = 6.0
         cfg.min_profit_per_slot_hour_gp = 1000.0
+        cfg.min_order_value_gp = 0  # isolate freshness from 100k order floor
         cfg.hourly_bucket_max_age_s = None
         cfg.hourly_bucket_max_age_h = None
         cfg.one_hour_max_age_h = None
@@ -354,6 +355,7 @@ class StrategyFixTest(unittest.TestCase):
                 cfg.entry_five_min_sell_guard = False  # explicit legacy fixture
                 cfg.placement_max_age_h = 6.0
                 cfg.min_profit_per_slot_hour_gp = 1000.0
+                cfg.min_order_value_gp = 0  # isolate reservation scope
                 got111 = rank(mapping, latest, {}, cfg, ledger=led,
                               one_hour=bucket, now=T0, account="111")
                 got222 = rank(mapping, latest, {}, cfg, ledger=led,

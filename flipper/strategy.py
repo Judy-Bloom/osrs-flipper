@@ -679,7 +679,7 @@ def rank(mapping: dict[int, ItemMapping], latest: dict[int, Latest],
             cfg, "exposure_frac_afk", default=0.45))
     else:
         exposure_frac = float(_cfg_get(
-            cfg, "exposure_frac_awake", default=0.50))
+            cfg, "exposure_frac_awake", default=0.10))
     remaining_exposure = exposure_frac * capital - committed
     cash_cap_gp = min(per_item_cap, remaining_exposure)
     if cash_cap_gp <= 0:
