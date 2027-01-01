@@ -236,21 +236,21 @@ class HumanizationTests(unittest.TestCase):
         self.assertLessEqual(cfg.humanize_micro_pause_prob, 0.005)
         self.assertLessEqual(cfg.logout_relogin_max_s, 120.0)
         self.assertLessEqual(cfg.logout_relogin_max_s, 20.0)
-        self.assertEqual(cfg.active_post_action_delay_min_s, 0.0)
-        self.assertEqual(cfg.active_post_action_delay_max_s, 10.0)
-        self.assertEqual(cfg.active_post_action_delay_mean_s, 4.0)
-        self.assertEqual(cfg.active_post_action_delay_sigma_s, 2.0)
+        self.assertEqual(cfg.active_reengage_delay_min_s, 0.0)
+        self.assertEqual(cfg.active_reengage_delay_max_s, 10.0)
+        self.assertEqual(cfg.active_reengage_delay_mean_s, 4.0)
+        self.assertEqual(cfg.active_reengage_delay_sigma_s, 2.0)
         for kw in ({"logout_relogin_min_s": 30.0,
                     "logout_relogin_max_s": 10.0},
                    {"logout_relogin_max_s": 121.0},
                    {"logout_relogin_min_s": -1.0},
                    {"humanize_tempo_sigma": 0.6},
                    {"humanize_micro_pause_prob": 0.5},
-                   {"active_post_action_delay_mean_s": 11.0},
-                   {"active_post_action_delay_min_s": -1.0},
-                   {"active_post_action_delay_max_s": 5.0,
-                    "active_post_action_delay_mean_s": 6.0},
-                   {"active_post_action_delay_sigma_s": 0.0}):
+                   {"active_reengage_delay_mean_s": 11.0},
+                   {"active_reengage_delay_min_s": -1.0},
+                   {"active_reengage_delay_max_s": 5.0,
+                    "active_reengage_delay_mean_s": 6.0},
+                   {"active_reengage_delay_sigma_s": 0.0}):
             with self.subTest(kw=kw):
                 with self.assertRaises(ValueError):
                     Config(**kw)

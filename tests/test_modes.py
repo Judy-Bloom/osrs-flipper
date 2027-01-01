@@ -320,10 +320,12 @@ class SupervisorModeSwitchTests(unittest.TestCase):
                            {"from_mode": "awake", "to_mode": "afk",
                             "source": "console"}), sup.audits)
 
+            sup._active_reengage_pending = False
             mpath.write_text("active", encoding="utf-8")
             self.assertTrue(sup._sync_operator_mode())
             self.assertEqual(sup.mode, MODE_ACTIVE)
             self.assertTrue(any("AFK -> ACTIVE" in m for m in sup.logs))
+            self.assertTrue(sup._active_reengage_pending)
 
             # Same-mode request is consumed without a switch/log.
             logs_before = len(sup.logs)

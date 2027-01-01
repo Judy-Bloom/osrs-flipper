@@ -2933,6 +2933,10 @@ unchanged):
 
 ## 42. 2026-12-31 - ACTIVE mode post-order pause (human-like timing)
 
+> Superseded in part by §44 (2027-01-01): the long pause now applies only
+> on first coming back to the RuneLite client; subsequent offers use the
+> short normal settle.
+
 After a cycle with order progress (placement/collection/cancellation or a
 Bridge board change — "an order finishes"), ACTIVE mode now waits a
 truncated-normal pause in `[0, 10]` seconds biased to **4 s** (configurable
@@ -2968,3 +2972,26 @@ Offline-tested in `tests/test_pacing_optimizer.py` and
   (same additive-extras pattern as prior O/S/W/J/u/f fixes); both live
   frames now readback exact `Rune warhammer`. Regression tests:
   `tests/test_rune_warhammer_query_ocr.py`.
+
+## 44. 2027-01-01 - First-return pause + fill idle slots with held floor asks
+
+- **ACTIVE re-engagement pause only on first return to the RuneLite
+  client.** The long truncated-normal delay (0-10s, mean 4s, sigma 2;
+  `active_reengage_delay_min_s/max_s/mean_s/sigma_s` (renamed from `active_post_action_delay_*`)) now runs once before
+  the first ACTIVE action after returning to the client: startup, resume
+  from operator/sleep pause, switching back to ACTIVE from AFK/SLEEP,
+  successful relogin/client reopen. It is consumed only in the real run
+  loop and is a no-op in dry-run. Between subsequent offers/actions after
+  order progress the old short normal settle (~0.4s, humanized
+  0.36-0.50s) is used again, so multiple slots can be set up promptly.
+- **No-loss held floor asks fill remaining idle slots.** After fresh
+  buys/patient passes/cleanup leave slots empty, `_place_held_floor_asks`
+  now defaults to `reserve_slots=0` and may place floor asks for multiple
+  tracked held lots in the same cycle (each one full inventory stack at
+  the minimum integer price clearing after-tax basis + held cushion; FIFO
+  worst-lot, value floor, skips/tail guards, fresh-bid non-crossing,
+  Bridge verification unchanged, horizon `held_floor` still protected
+  from stall/early/tail/rotation cancellation). The optional
+  `reserve_slots` argument remains for tests/internal callers. This
+  prevents an empty slot with sellable inventory sitting idle while other
+  slots trade, especially across AFK waits.

@@ -347,39 +347,74 @@ class ProgressAndRunTests(unittest.TestCase):
         self.addCleanup(_close_handlers)
         return sup
 
-    def test_run_settle_after_progress(self):
-        outs = iter([["slot 0: bought 10x Bones @44 — because: rank #1"],
+    def test_run_short_settle_after_progress(self):
+        outs = iter([["slot 0: bought 10x Bones @44 - because: rank #1"],
                      ["slot 0: no candidate clears cash/floor (pool=0)"]])
         sup = self._run_sup(lambda: next(outs))
-        sup._sample_active_post_action_delay = lambda: 4.25
         sup.run(iterations=2)
-        # ACTIVE post-order pause (truncated normal 0-10s biased to 4s)
-        # after progress, none after the last iteration.
-        self.assertEqual(sup.slept, [4.25])
+        # Short settle between offers/actions after progress; the long
+        # re-engagement pause is only on first return to the client.
+        self.assertEqual(sup.slept, [0.4])
 
-    def test_active_post_action_delay_uses_truncated_normal_defaults(self):
+    def test_run_active_reengage_delay_only_on_first_return(self):
+        outs = iter([["slot 0: bought 10x Bones @44 - because: rank #1"],
+                     ["slot 1: bought 10x Bones @44 - because: rank #2"],
+                     ["slot 2: no candidate clears cash/floor (pool=0)"]])
+        sup = self._run_sup(lambda: next(outs))
+        sup.client.input.dry_run = False  # live path
+        sup._active_reengage_pending = True
+        sup._sample_active_reengage_delay = lambda: 4.25
+        sup.run(iterations=3)
+        # 4.25s once before the first action, then short 0.4s settles
+        # between subsequent offer setups.
+        self.assertEqual(sup.slept, [4.25, 0.4, 0.4])
+
+    def test_active_reengage_delay_uses_truncated_normal_defaults(self):
         sup = self._run_sup(lambda: [])
         sup.cfg = Config()
-        self.assertEqual(sup._active_post_action_delay_bounds(),
+        self.assertEqual(sup._active_reengage_delay_bounds(),
                          (0.0, 10.0, 4.0, 2.0))
-        xs = [sup._sample_active_post_action_delay() for _ in range(4000)]
+        xs = [sup._sample_active_reengage_delay() for _ in range(4000)]
         self.assertTrue(all(0.0 <= x <= 10.0 for x in xs))
         mean = sum(xs) / len(xs)
         self.assertGreater(mean, 3.6)
         self.assertLess(mean, 4.4)
         # Disabled via max=0 -> immediate.
-        sup.cfg = Config(active_post_action_delay_max_s=0.0,
-                         active_post_action_delay_mean_s=0.0)
-        self.assertEqual(sup._sample_active_post_action_delay(), 0.0)
+        sup.cfg = Config(active_reengage_delay_max_s=0.0,
+                         active_reengage_delay_mean_s=0.0)
+        self.assertEqual(sup._sample_active_reengage_delay(), 0.0)
 
     def test_sleep_mode_keeps_tiny_settle_after_progress(self):
-        outs = iter([["slot 0: bought 10x Bones @44 — because: rank #1"],
+        outs = iter([["slot 0: bought 10x Bones @44 - because: rank #1"],
                      ["slot 0: no candidate clears cash/floor (pool=0)"]])
         sup = self._run_sup(lambda: next(outs))
         sup.mode = "sleep"
-        sup._sample_active_post_action_delay = lambda: 9.9
         sup.run(iterations=2)
         self.assertEqual(sup.slept, [0.4])
+
+    def test_active_reengage_is_one_shot_only_on_return(self):
+        sup = self._run_sup(lambda: [])
+        sup.client.input.dry_run = False
+        sup._active_reengage_pending = True
+        sup._in_run_loop = True
+        sup._sample_active_reengage_delay = lambda: 4.25
+        self.assertEqual(sup._maybe_active_reengage_pause(), 4.25)
+        self.assertEqual(sup.slept, [4.25])
+        self.assertFalse(sup._active_reengage_pending)
+        # Already consumed: subsequent actions get no long pause.
+        self.assertEqual(sup._maybe_active_reengage_pause(), 0.0)
+        self.assertEqual(sup.slept, [4.25])
+        # Non-ACTIVE mode leaves it armed for the next ACTIVE return.
+        sup._active_reengage_pending = True
+        sup.mode = "afk"
+        self.assertEqual(sup._maybe_active_reengage_pause(), 0.0)
+        self.assertTrue(sup._active_reengage_pending)
+        # Dry-run consumes without sleeping.
+        sup.mode = "awake"
+        sup.client.input.dry_run = True
+        self.assertEqual(sup._maybe_active_reengage_pause(), 0.0)
+        self.assertFalse(sup._active_reengage_pending)
+        self.assertEqual(sup.slept, [4.25])
 
     def test_run_no_progress_uses_next_poll(self):
         sup = self._run_sup(lambda: ["slot 0: no candidate clears cash/floor (pool=0)"])

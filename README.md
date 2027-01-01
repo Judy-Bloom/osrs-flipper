@@ -314,7 +314,8 @@ Manual / diagnostic commands:
   floor defaults to 5,000 gp (`held_relist_min_order_value_gp`). Below-quote
   lots can rest in otherwise-idle GE slots at their full-stack no-loss
   floor ask (horizon `held_floor`, protected from stall/tail/rotation
-  cancellation), leaving one slot reserved for fresh buys/patient bids.
+  cancellation), filling all remaining idle slots after buys/patient
+  passes (default reserve 0; multiple floor asks per cycle).
 - Clean pre-Confirm refusals retry the same item up to 3 times with a fresh
   frame before cooling down and rotating; sell setup and collection also
   retry up to 3 times; `/timeseries` 5m near-level evidence is still

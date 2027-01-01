@@ -167,6 +167,8 @@ class PauseSupervisorTests(unittest.TestCase):
                              ["paused_by_operator", "resumed_by_operator"])
             self.assertEqual(self._phases, ["paused", "resumed"])
             self.assertFalse(sup._pause_active())
+            # Resume arms the one-shot ACTIVE first-return pause.
+            self.assertTrue(sup._active_reengage_pending)
 
     def test_wait_while_paused_noop_when_not_paused(self):
         with tempfile.TemporaryDirectory() as td:

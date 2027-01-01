@@ -4,10 +4,12 @@ When every buy/patient pass leaves GE slots empty, the bot may rest a
 held lot at its full-stack no-loss floor ask (after-tax basis + held
 cushion) even while the current quote is below that floor.  The ask can
 only fill at a no-loss price; it is tagged horizon ``held_floor`` and is
-protected from stall/early/tail/rotation cancellation.  At least one
-empty GE slot is reserved for fresh buys/patient bids.  Also verifies
-the 12-stack hard pause default is disabled (0) per operator
-clarification.  Offline only: temp DBs + fake client/prices/bridge.
+protected from stall/early/tail/rotation cancellation.  By default every
+remaining idle slot is filled with the next best floor ask (reserve 0,
+operator clarification 2027-01-01); an explicit reserve is still
+supported for tests.  Also verifies the 12-stack hard pause default is
+disabled (0) per operator clarification.  Offline only: temp DBs + fake
+client/prices/bridge.
 """
 from __future__ import annotations
 
@@ -138,27 +140,56 @@ class HeldFloorAskTests(_Fixture, unittest.TestCase):
         self.assertFalse(any("slot 0 still EMPTY" in a for a in actions),
                          actions)
 
-    def test_reserves_one_empty_slot_for_fresh_buys(self):
-        sup = self.make_sup(dry=False, candidates=[])
-        sup.client.sell_mutation = self._live_sell_mutation()
+    def _seed_two_floor_lots(self, sup):
         self._seed(sup=sup, item_id=1119, name="Steel platebody",
                    qty=100, cost=800.0, high=800, low=790, slot=5, key="h1")
         self.set_mapping(2222, "Candidate item", limit=100000)
         self._seed(sup=sup, item_id=2222, name="Candidate item",
                    qty=50, cost=500.0, high=480, low=470, slot=6, key="h2")
+
+    def test_default_fills_all_remaining_empty_slots(self):
+        sup = self.make_sup(dry=False, candidates=[])
+        sup.client.sell_mutation = self._live_sell_mutation()
+        self._seed_two_floor_lots(sup)
         st = sup._read_bridge()
         out1 = sup._place_held_floor_asks(st, sup._offers(st))
-        self.assertEqual(len(out1), 1, out1)
-        st2 = sup._read_bridge()
-        out2 = sup._place_held_floor_asks(st2, sup._offers(st2))
-        self.assertEqual(len(out2), 1, out2)
-        st3 = sup._read_bridge()
-        # Only one slot left: reserved for fresh buys -> no third ask.
-        out3 = sup._place_held_floor_asks(st3, sup._offers(st3))
-        self.assertEqual(out3, [])
+        # Both held lots fill two idle slots in the same pass (default
+        # reserve_slots=0), leaving only the third slot empty.
+        self.assertEqual(len(out1), 2, out1)
         self.assertEqual(len(sup.client.find("setup_sell_offer")), 2)
-        self.assertEqual(len(sup._trusted_empty_slots(st3, sup._offers(st3))), 1)
+        st2 = sup._read_bridge()
+        self.assertEqual(len(sup._trusted_empty_slots(st2, sup._offers(st2))), 1)
         self.assertEqual(sup._held_lots(), [])
+        out2 = sup._place_held_floor_asks(st2, sup._offers(st2))
+        self.assertEqual(out2, [])
+
+    def test_optional_reserve_keeps_one_slot_for_fresh_buys(self):
+        sup = self.make_sup(dry=False, candidates=[])
+        sup.client.sell_mutation = self._live_sell_mutation()
+        self._seed_two_floor_lots(sup)
+        st = sup._read_bridge()
+        # 3 empty slots, reserve 1 -> at most 2 asks placed in this pass,
+        # leaving the reserved slot empty for fresh buys.
+        out1 = sup._place_held_floor_asks(st, sup._offers(st), reserve_slots=1)
+        self.assertEqual(len(out1), 2, out1)
+        self.assertEqual(len(sup.client.find("setup_sell_offer")), 2)
+        st2 = sup._read_bridge()
+        self.assertEqual(len(sup._trusted_empty_slots(st2, sup._offers(st2))), 1)
+        out2 = sup._place_held_floor_asks(st2, sup._offers(st2), reserve_slots=1)
+        self.assertEqual(out2, [])
+        self.assertEqual(sup._held_lots(), [])
+
+    def test_cycle_fills_multiple_empty_slots_with_floor_asks(self):
+        sup = self.make_sup(dry=False, candidates=[])
+        sup.client.sell_mutation = self._live_sell_mutation()
+        self._seed_two_floor_lots(sup)
+        actions = sup.cycle()
+        listed = [a for a in actions
+                  if "no-loss floor ask @" in a and "listed" in a]
+        self.assertEqual(len(listed), 2, actions)
+        self.assertEqual(len(sup.client.find("setup_sell_offer")), 2)
+        st = sup._read_bridge()
+        self.assertEqual(len(sup._trusted_empty_slots(st, sup._offers(st))), 1)
 
     def test_quote_clearing_lot_is_left_to_normal_relist_lane(self):
         sup = self._seed(dry=True, high=1000, low=900)

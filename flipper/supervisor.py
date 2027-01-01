@@ -359,6 +359,10 @@ class Supervisor:
         # until the next offer-update timer expires.
         self._afk_logout_deferred_logged = False
         self._timing_obj = None
+        # One-shot ACTIVE first-return-to-client pause (startup/resume/
+        # mode switch/relogin); consumed only inside the real run loop.
+        self._active_reengage_pending = True
+        self._in_run_loop = False
 
         # Lazy logging/audit (created on first write in run(), so unit
         # tests that only call cycle() do not litter the workspace).
@@ -1400,21 +1404,23 @@ class Supervisor:
             pass
         return float(base)
 
-    def _active_post_action_delay_bounds(self):
-        """(lo, hi, mean, sigma) for the ACTIVE post-progress pause.
+    def _active_reengage_delay_bounds(self):
+        """(lo, hi, mean, sigma) for the ACTIVE client re-engagement pause.
 
+        Applied once when first coming back to the RuneLite client
+        (startup/resume/wake/mode switch/relogin), not after every offer.
         Truncated normal in [min, max] biased to mean (defaults 0/10/4/2s);
         malformed/missing config falls back to the operator defaults."""
         cfg = getattr(self, "cfg", None)
         try:
             lo = max(0.0, float(getattr(
-                cfg, "active_post_action_delay_min_s", 0.0)))
+                cfg, "active_reengage_delay_min_s", 0.0)))
             hi = max(lo, float(getattr(
-                cfg, "active_post_action_delay_max_s", 10.0)))
+                cfg, "active_reengage_delay_max_s", 10.0)))
             mean = float(getattr(
-                cfg, "active_post_action_delay_mean_s", 4.0))
+                cfg, "active_reengage_delay_mean_s", 4.0))
             sigma = abs(float(getattr(
-                cfg, "active_post_action_delay_sigma_s", 2.0)))
+                cfg, "active_reengage_delay_sigma_s", 2.0)))
         except (TypeError, ValueError):
             lo, hi, mean, sigma = 0.0, 10.0, 4.0, 2.0
         if not (math.isfinite(lo) and math.isfinite(hi)
@@ -1423,10 +1429,10 @@ class Supervisor:
         mean = min(hi, max(lo, mean))
         return lo, hi, mean, sigma
 
-    def _sample_active_post_action_delay(self) -> float:
-        """ACTIVE mode pause after order progress before the next action:
-        truncated normal in [min, max] biased to 4s (never negative)."""
-        lo, hi, mean, sigma = self._active_post_action_delay_bounds()
+    def _sample_active_reengage_delay(self) -> float:
+        """ACTIVE mode first-return-to-client pause: truncated normal in
+        [min, max] biased to 4s (never negative)."""
+        lo, hi, mean, sigma = self._active_reengage_delay_bounds()
         if hi <= 0.0:
             return 0.0
         if hi <= lo:
@@ -1435,6 +1441,29 @@ class Supervisor:
             return min(hi, max(lo, mean))
         from .humanize import truncated_normal
         return float(truncated_normal(mean, sigma, lo, hi, rng=random))
+
+    def _mark_active_reengage(self) -> None:
+        """Arm the one-shot ACTIVE first-return-to-client pause."""
+        self._active_reengage_pending = True
+
+    def _maybe_active_reengage_pause(self) -> float:
+        """Sleep once before the first ACTIVE action after returning to
+        the RuneLite client.  No-op in dry-run/tests unless the caller is
+        the real run loop; never shortens safety gates."""
+        if not getattr(self, "_active_reengage_pending", False):
+            return 0.0
+        if not getattr(self, "_in_run_loop", False):
+            return 0.0
+        if getattr(self, "_dry_run", False):
+            self._active_reengage_pending = False
+            return 0.0
+        if getattr(self, "mode", MODE_ACTIVE) != MODE_ACTIVE:
+            return 0.0
+        self._active_reengage_pending = False
+        delay = float(self._sample_active_reengage_delay())
+        if delay > 0.0:
+            self._interruptible_sleep(delay)
+        return delay
 
     def _logout_relogin_delay_bounds(self) -> tuple[float, float]:
         cfg = getattr(self, "cfg", None)
@@ -1628,6 +1657,8 @@ class Supervisor:
         self.mode = target
         self._active_takeover_pending = bool(
             target == MODE_ACTIVE and current != MODE_ACTIVE)
+        if target == MODE_ACTIVE and current != MODE_ACTIVE:
+            self._mark_active_reengage()
         self._afk_next_check_ts = None
         try:
             self._candidates = None
@@ -1956,6 +1987,8 @@ class Supervisor:
         self.mode = target
         self._active_takeover_pending = bool(
             target == MODE_ACTIVE and current != MODE_ACTIVE)
+        if target == MODE_ACTIVE and current != MODE_ACTIVE:
+            self._mark_active_reengage()
         self._afk_next_check_ts = None
         try:
             self._candidates = None
@@ -2669,6 +2702,7 @@ class Supervisor:
                 steps = 0
                 if self._pause_active():
                     self._pause_dash_refresh("paused")
+        self._mark_active_reengage()
         auto_resumed = bool(getattr(self, "_schedule_auto_resumed", False))
         self._schedule_auto_resumed = False
         if auto_resumed:
@@ -2757,6 +2791,8 @@ class Supervisor:
             restore = current
         if current != restore:
             self.mode = restore
+            if restore == MODE_ACTIVE:
+                self._mark_active_reengage()
             try:
                 self._candidates = None
                 self._candidates_at = 0.0
@@ -9415,15 +9451,16 @@ class Supervisor:
 
     def _place_held_floor_asks(self, state: dict,
                                offers: list[dict] | None = None,
-                               reserve_slots: int = 1) -> list[str]:
-        """Place at most ONE held-lot full-stack no-loss floor ask into a
-        trusted-empty slot, leaving ``reserve_slots`` empty slots for
-        fresh buys/patient bids (awake/AFK only; sleep untouched).  The
-        ask is computed from the never-below-basis held floor, so even
-        if it sits above the current quote it can only fill at a no-loss
-        price.  Tagged horizon ``held_floor`` and protected from
-        stall/early/tail/rotation cancellation.  Bridge-verified
-        placement; dry-run previews only.  PanicHalt propagates."""
+                               reserve_slots: int = 0) -> list[str]:
+        """Place held-lot full-stack no-loss floor asks into trusted-empty
+        slots, leaving ``reserve_slots`` empty (default 0: fill every
+        remaining idle slot, operator clarification 2027-01-01; awake/AFK
+        only, sleep untouched).  Each ask is computed from the
+        never-below-basis held floor, so even if it sits above the
+        current quote it can only fill at a no-loss price.  Tagged
+        horizon ``held_floor`` and protected from stall/early/tail/
+        rotation cancellation.  Multiple fills per pass are Bridge-
+        verified; dry-run previews only.  PanicHalt propagates."""
         out: list[str] = []
         if self._operator_stop_requested():
             return ["operator control pending - held floor ask skipped"]
@@ -9474,16 +9511,18 @@ class Supervisor:
                         f"({cand['gap_ratio'] * 100:.1f}% below floor)")
             return "no fresh high quote; below floor at last quote"
 
+        slots_available = max(0, len(empty) - reserve)
         if self._dry_run:
-            cand = candidates[0]
-            out.append(
-                f"held {cand['qty']}x {cand['item_name']}: would list "
-                f"no-loss floor ask @{cand['floor_price']:,} "
-                f"(slot {empty[0]})" + _detail(cand, _gap_text(cand)))
+            for _idx, cand in enumerate(candidates[:slots_available]):
+                out.append(
+                    f"held {cand['qty']}x {cand['item_name']}: would list "
+                    f"no-loss floor ask @{cand['floor_price']:,} "
+                    f"(slot {empty[_idx]})" + _detail(cand, _gap_text(cand)))
             return out
+        attempt_cap = max(3, slots_available + 2)
         real_attempts = 0
         for cand in candidates:
-            if real_attempts >= 2:
+            if real_attempts >= attempt_cap:
                 break
             item_id = int(cand["item_id"])
             name = cand["item_name"]
@@ -9561,10 +9600,9 @@ class Supervisor:
                     f"held {sell_qty}x {name}: no-loss floor ask "
                     f"@{floor_price:,} listed (cost basis {cost:,.0f}, "
                     f"Bridge-verified)" + _detail(_cand_row, gap_txt))
-                break
+                continue  # next idle slot gets the next floor candidate
             out.append(f"held {name}: no-loss floor ask NOT Bridge-verified; "
                        "still held")
-            # Failed attempt: try the next lot (max 2 real attempts/cycle).
         return out
 
     # -- verified replacement buy (stall recovery / cancelled recovery) -----------------------
@@ -13465,6 +13503,7 @@ class Supervisor:
             self._client_recovery_tick()
         self._afk_next_check_ts = None
         sleep_prep = self._maybe_begin_sleep_prep()
+        self._maybe_active_reengage_pause()
         # Cycle-scoped GE-unavailable memo (see _ensure_open): the
         # memo only applies while a cycle is running; direct
         # _ensure_open() calls outside cycle() behave as before.
@@ -13502,6 +13541,7 @@ class Supervisor:
         self._wait_while_paused()
         if self._operator_stop_requested():
             return ["operator control pending - cycle actions deferred"]
+        self._maybe_active_reengage_pause()
         actions: list[str] = []
         try:
             self._dash_cycle_count = int(getattr(self, "_dash_cycle_count", 0) or 0) + 1
@@ -13589,6 +13629,7 @@ class Supervisor:
                         state, errs = fresh, []
                         force_login_transition = True
                         handled = True
+                        self._mark_active_reengage()
                     else:
                         return actions
                 if not handled:
@@ -13600,6 +13641,7 @@ class Supervisor:
                             state, errs = _fresh_state, []
                             force_login_transition = True
                             handled = True
+                            self._mark_active_reengage()
                         else:
                             return actions
                 if not handled:
@@ -13704,6 +13746,10 @@ class Supervisor:
             else:
                 self._sync_events(state)
             self._prev_logged_in = state.get("loggedIn") is True
+            # A successful relogin/reopen during this cycle arms the
+            # one-shot ACTIVE first-return-to-client pause; apply it
+            # before any trading/collection input below.
+            self._maybe_active_reengage_pause()
             if self._last_sync_error:
                 block_buys = True
                 actions.append(f"event sync failed ({self._last_sync_error}) - buys blocked this cycle")
@@ -14116,10 +14162,11 @@ class Supervisor:
                     if _c8 is not None:
                         coins = _c8
                 # Last-resort idle-slot use: when every buy/patient pass
-                # left slots empty, rest a held lot at its no-loss floor
-                # ask (never below after-tax basis; one reserved empty
-                # slot remains for fresh buys/patient bids).  Protected
-                # horizon held_floor; Bridge-verified; one per cycle.
+                # left slots empty, rest held lots at their no-loss floor
+                # asks (never below after-tax basis), filling all
+                # remaining idle slots by default (reserve_slots=0,
+                # operator clarification 2027-01-01).  Protected
+                # horizon held_floor; Bridge-verified.
                 try:
                     _floor_actions = self._place_held_floor_asks(state, offers)
                 except PanicHalt:
@@ -14245,6 +14292,7 @@ class Supervisor:
                     self._log_msg(_line)
             except Exception as _e:
                 self._log_msg(f"held-lot reconciliation skipped: {_e!r}")
+        self._in_run_loop = True
         try:
             while iterations is None or n < iterations:
                 self._assert_not_panicked()
@@ -14264,6 +14312,9 @@ class Supervisor:
                     raise
                 except Exception:
                     pass
+                # One-shot ACTIVE first-return-to-client pause before the
+                # first action after startup/resume/wake/mode switch.
+                self._maybe_active_reengage_pause()
                 try:
                     _cycle_actions = self.cycle()
                 except KeyboardInterrupt:
@@ -14337,27 +14388,25 @@ class Supervisor:
                             and not getattr(self, "_poll_explicit", False)
                             and self._cycle_made_progress(_cycle_actions)):
                         # Real progress (placed/collected/cancelled or
-                        # board changed).  ACTIVE waits a human-like
-                        # truncated-normal pause biased to 4s (0-10s)
-                        # before springing into the next action after
-                        # an order finishes.  SLEEP keeps the tiny
-                        # settle; AFK is handled above.
-                        if getattr(self, "mode", MODE_ACTIVE) == MODE_ACTIVE:
-                            self._interruptible_sleep(
-                                self._sample_active_post_action_delay())
+                        # board changed): short normal settle so
+                        # subsequent offers/actions are set up promptly.
+                        # The longer human-like pause is reserved for
+                        # first coming back to the RuneLite client
+                        # (one-shot re-engagement above).  AFK is
+                        # handled above.
+                        _tp = self._timing_profile()
+                        if _tp is not None:
+                            self._interruptible_sleep(_tp.interval(
+                                0.42, sigma=0.12, lo=0.36, hi=0.50))
                         else:
-                            _tp = self._timing_profile()
-                            if _tp is not None:
-                                self._interruptible_sleep(_tp.interval(
-                                    0.42, sigma=0.12, lo=0.36, hi=0.50))
-                            else:
-                                self._interruptible_sleep(0.4)
+                            self._interruptible_sleep(0.4)
                     else:
                         self._inter_cycle_wait()
         except KeyboardInterrupt:
             self._log_msg("Stopped (Ctrl-C / panic).")
             self._audit_event("run_stopped_panic_or_interrupt")
         finally:
+            self._in_run_loop = False
             self._audit_event("run_end", cycles=n)
             self.close()
 
