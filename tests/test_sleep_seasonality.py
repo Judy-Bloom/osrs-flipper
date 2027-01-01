@@ -154,9 +154,14 @@ class SeasonalityHelperTests(unittest.TestCase):
         self.assertEqual(cfg.sleep_seasonality_lookback, "7d")
         self.assertEqual(cfg.sleep_seasonality_min_days, 3)
         self.assertEqual(cfg.sleep_flow_quantile, 0.25)
+        self.assertEqual(cfg.sleep_queue_share, 0.25)
+        self.assertEqual(cfg.sleep_buy_limit_windows, 3)
+        self.assertEqual(cfg.sleep_per_item_cap_gp, 4_000_000)
+        self.assertEqual(cfg.share_penny_sleep, 0.25)
+        self.assertEqual(cfg.sleep_max_eta_h, 12.0)
         self.assertTrue(cfg.sleep_spike_guard_enabled)
         self.assertEqual(cfg.sleep_spike_max_bucket_mult, 5.0)
-        self.assertEqual(cfg.sleep_prep_max_rotations, 1)
+        self.assertEqual(cfg.sleep_prep_max_rotations, 3)
         self.assertTrue(cfg.sleep_relogin_watchdog_enabled)
         bad = [
             {"sleep_seasonality_lookback": "  "},
@@ -165,6 +170,11 @@ class SeasonalityHelperTests(unittest.TestCase):
             {"sleep_seasonality_min_days": 31},
             {"sleep_flow_quantile": 0.0},
             {"sleep_flow_quantile": 1.1},
+            {"sleep_queue_share": 0.0},
+            {"sleep_queue_share": 1.1},
+            {"sleep_buy_limit_windows": 0},
+            {"sleep_buy_limit_windows": 7},
+            {"sleep_per_item_cap_gp": 0},
             {"sleep_spike_max_bucket_mult": 0.5},
             {"sleep_buy_window_utc_start_h": 24},
             {"sleep_buy_window_utc_end_h": -1},
@@ -221,7 +231,8 @@ def _stats(buy_flows, sell_flows):
 class SeasonalRankTests(unittest.TestCase):
     def test_seasonal_sizing_uses_q25_window_fill(self):
         m, lat, oh, five = _rank_fixture()
-        # Buy flows mean 4000/9=444.44/hr; q25 of 0.15*flows = 375.
+        # Buy flows mean 4000/9=444.44/hr; q25 of 0.25*flows = 625,
+        # human-friendly buy sizing rounds 625 down to 620.
         st = _stats([1000, 2000, 3000, 4000, 5000, 6000, 7000],
                     [10000] * 7)
         cfg = _cfg()
@@ -236,22 +247,22 @@ class SeasonalRankTests(unittest.TestCase):
                    sleep_flows={7777: st})
         self.assertEqual(len(got), 1, got)
         c = got[0]
-        self.assertEqual(c.achievable_qty, 375)
+        self.assertEqual(c.achievable_qty, 620)
         self.assertIn("seasonal_flow", c.flags)
         self.assertEqual(c.buy_price, 1001)
         self.assertEqual(c.sell_price, 1099)
-        self.assertEqual(c.projected_profit_gp, 375 * 77)
+        self.assertEqual(c.projected_profit_gp, 620 * 77)
         self.assertEqual(c.low_vol_h, 444)
         self.assertEqual(c.high_vol_h, 714)
         self.assertEqual(c.hourly_volume, 1158)
-        eta_buy = 375 / (0.15 * (4000 / 9))
+        eta_buy = 620 / (0.25 * (4000 / 9))
         self.assertAlmostEqual(c.eta_buy_h, eta_buy, places=4)
 
         # String-keyed mapping also works.
         got_s = rank(m, lat, five, cfg, one_hour=oh, now=NOW,
                      equity=14_000_000, mode="sleep",
                      sleep_flows={"7777": st})
-        self.assertEqual([c.achievable_qty for c in got_s], [375])
+        self.assertEqual([c.achievable_qty for c in got_s], [620])
 
     def test_sell_window_cap_binds(self):
         m, lat, oh, five = _rank_fixture()
@@ -259,8 +270,8 @@ class SeasonalRankTests(unittest.TestCase):
         got = rank(m, lat, five, _cfg(), one_hour=oh, now=NOW,
                    equity=14_000_000, mode="sleep", sleep_flows={7777: st})
         self.assertEqual(len(got), 1)
-        # q25 sell fills = floor(0.15 * 4000) = 600 < buy q25 15000
-        self.assertEqual(got[0].achievable_qty, 600)
+        # q25 sell fills = floor(0.25 * 4000) = 1000 < buy q25 25000
+        self.assertEqual(got[0].achievable_qty, 1000)
 
     def test_spike_guard_rejects_bucket_outlier_and_can_disable(self):
         m, lat, oh, five = _rank_fixture(lv=5000, hv=5000)
@@ -278,8 +289,8 @@ class SeasonalRankTests(unittest.TestCase):
                        one_hour=oh, now=NOW, equity=14_000_000,
                        mode="sleep", sleep_flows={7777: st})
         self.assertEqual(len(got_off), 1)
-        # Sizing still uses the seasonal flows (375), never the spike bucket.
-        self.assertEqual(got_off[0].achievable_qty, 375)
+        # Sizing uses the seasonal flows (625 -> rounded 620), never the spike bucket.
+        self.assertEqual(got_off[0].achievable_qty, 620)
 
     def test_seasonal_liquidity_floor_rejects_thin_history(self):
         m, lat, oh, five = _rank_fixture()  # current bucket 1000/1000 passes
@@ -375,10 +386,11 @@ class _SupSeasonalityFixture(unittest.TestCase):
         self.assertEqual(len(got), 1, got)
         self.assertEqual(got[0].item_id, 7777)
         self.assertIn("seasonal_flow", got[0].flags)
-        # seasonal q25: 9h * 1000 * 0.15 = 1350, sell 14h * 1000 * 0.15 =
-        # 2100 -> q_vol 1350, capped by 1M per-item cap // 1001 = 999;
-        # legacy q_vol=min(4*0.15*1000, 0.5*1000)=500.
-        self.assertEqual(got[0].achievable_qty, 999)
+        # seasonal q25: 9h * 1000 * 0.25 = 2250, sell 14h * 1000 * 0.25 =
+        # 3500 -> q_vol 2250 -> human-friendly 2222 (4M sleep per-item cap
+        # no longer binds here);
+        # legacy q_vol=min(4*0.25*1000, 0.5*1000)=500.
+        self.assertEqual(got[0].achievable_qty, 2222)
         self.assertEqual([c[0] for c in calls], [7777])
         self.assertEqual(calls[0][1], "7d")
         # Cache: second rank reuses history (no extra timeseries call).

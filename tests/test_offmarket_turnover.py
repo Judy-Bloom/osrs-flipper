@@ -272,7 +272,7 @@ class EarlyBuyTests(Base):
     def test_early_buy_cancels_with_quarter_cooldown(self):
         o = self._buy_offer()
         sup = self.make_sup(dry=False)
-        # listed 359 -> policy margin 9 -> fresh low 368 is gap==margin.
+        # listed 359 -> policy margin 8 (2.0%); fresh low 368 is >= margin gap.
         calls = self._stub_sell_env(sup, fresh_low=368)
         # bridge identity re-read needs the buy at slot 2
         sup._state["grandExchange"]["offers"]["2"] = o
@@ -283,15 +283,15 @@ class EarlyBuyTests(Base):
         self.assertEqual(sup.ledger.reprice_count(sup.account, 2, o["placedAt"]), 1)
 
     def test_small_tick_below_policy_margin_keeps_resting_with_backoff(self):
-        o = self._buy_offer()  # listed 359, margin 9
+        o = self._buy_offer()  # listed 359, margin 8 at 2.0% awake floor
         sup = self.make_sup(dry=False)
-        calls = self._stub_sell_env(sup, fresh_low=360)  # gap 1 < 9
+        calls = self._stub_sell_env(sup, fresh_low=360)  # gap 1 < 8
         sup._state["grandExchange"]["offers"]["2"] = o
         now = time.time()
         res = sup._early_offmarket_review(o, "active_buy", 2, 1605, 130.0, now, False)
         self.assertEqual(len(res), 1, res)
         self.assertIn("leaving resting", res[0])
-        self.assertIn("policy margin 9", res[0])
+        self.assertIn("policy margin 8", res[0])
         self.assertEqual(calls["cancel"], [])
         backoff = float(sup.ledger.kv_get(self._early_key(sup, o)))
         self.assertAlmostEqual(backoff - now, 60.0, delta=2.0)

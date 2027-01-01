@@ -154,6 +154,7 @@ class SleepSupervisorTests(unittest.TestCase):
         sup._audit_event = lambda ev, **kw: sup.audits.append((ev, kw))
         sup._dash_update = lambda phase=None, **kw: None
         sup._pause_dash_refresh = lambda phase: None
+        sup._sleep_prep_boundary_check = lambda: (True, "test boundary trusted")
         return sup
 
     def _events(self, sup):
@@ -292,12 +293,36 @@ class SleepSupervisorTests(unittest.TestCase):
             sup._cycle_inner = boom
             with self.assertRaises(RuntimeError):
                 sup.cycle()
-            self.assertFalse(sup._pause_file_path().exists())
+            self.assertTrue(sup._pause_file_path().exists())
             self.assertFalse(sleep.exists())
             self.assertEqual(sup.mode, "awake")
             self.assertFalse(sup._sleep_prep_active)
             self.assertIn("prep failed", "\n".join(sup.logs))
+            self.assertIn("NOT verified ready", "\n".join(sup.logs))
             self.assertIn("sleep_prep_failed", self._events(sup))
+
+    def test_untrusted_boundary_pauses_safely_without_ready_marker(self):
+        with tempfile.TemporaryDirectory() as td:
+            sup = self._sup(td)
+            sup._sleep_prep_boundary_check = lambda: (
+                False, "Bridge untrusted (not logged in)")
+            sleep = sup._sleep_marker_path()
+            sleep.parent.mkdir(parents=True)
+            sleep.write_text("request", encoding="utf-8")
+            sup._cycle_inner = lambda: ["GE Bridge untrusted - skipping cycle actions"]
+            actions = sup.cycle()
+            self.assertEqual(actions, ["GE Bridge untrusted - skipping cycle actions"])
+            self.assertTrue(sup._pause_file_path().exists())
+            self.assertFalse(sleep.exists())
+            self.assertEqual(sup.mode, "awake")
+            self.assertEqual(sup._sleep_ui_state(), "idle")
+            joined = "\n".join(sup.logs)
+            self.assertIn("prep incomplete", joined)
+            self.assertIn("NOT verified ready", joined)
+            self.assertNotIn("overnight prep complete", joined)
+            ev = self._events(sup)
+            self.assertIn("sleep_prep_incomplete", ev)
+            self.assertNotIn("sleep_prep_complete", ev)
 
     def test_stale_ready_marker_without_pause_cleans_up(self):
         with tempfile.TemporaryDirectory() as td:

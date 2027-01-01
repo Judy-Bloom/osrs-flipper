@@ -62,7 +62,7 @@ class TestTunedDefaults(unittest.TestCase):
         self.assertEqual(cfg.min_margin_gp, 2)
         self.assertEqual(cfg.fill_horizon_awake_h, 1.0)
         self.assertEqual(cfg.hourly_bucket_max_age_s, 14400)
-        self.assertEqual(cfg.min_margin_pct_awake, 2.5)
+        self.assertEqual(cfg.min_margin_pct_awake, 2.0)
         self.assertEqual(cfg.min_margin_pct_sleep, 5.0)
 
     def test_config_load_overrides_validate(self):

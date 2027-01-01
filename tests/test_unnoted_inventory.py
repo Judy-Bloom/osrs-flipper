@@ -86,6 +86,7 @@ class DiscoverAndSellTests(unittest.TestCase):
     def _sup(self, rows):
         sup = bare_sup()
         sup._held_lots = lambda: [dict(self.LOT)]
+        sup._sell_price_clears_fifo_basis = lambda *a, **kw: True
         sup.state = inv_state(rows)
         return sup
 

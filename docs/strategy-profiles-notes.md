@@ -9,7 +9,7 @@ If profiles are ever added, they should be parameter bundles over the existing e
 
 **Non-overridable safety envelope shared by every profile:**
 - F2P buys only, GE slots 0–2 only.
-- Bank never touched: no bank withdraw/deposit, never GE-main Collect; offer-view collection boxes only.
+- Bank never touched: no bank withdraw/deposit. GE-main Collect only for fully completed offers with inventory headroom; cancelled/partial collections use offer-view boxes.
 - Buy offers funded from fresh Bridge inventory coins only (pre-Confirm cash gate); post-Confirm Bridge verification; Bridge account-trust gates and `expected_account_hash` / `expected_rsn` pinning.
 - `PanicHalt` (F9 latch / `panic.halt`) always propagates and stops input.
 - Held lots never sold below purchase cost after tax (no-loss realized floor). A profile may adjust the minimum *profit cushion* above cost only if every held exit still nets strictly more than `cost_unit` after tax (`net(S) > cost_unit`).

@@ -267,14 +267,14 @@ class HeldRecoupFloorTest(unittest.TestCase):
             low_volume=5000, timestamp=now)
 
     def test_steel_bar_lists_below_policy_margin_above_recoup_floor(self):
-        # cost 463: policy margin = max(10, ceil(2.5%*463)=12); recoup
-        # floor = max(2, ceil(0.5%*463)=3).  H=483 -> S=norm(482),
-        # net margin 9 (>=3, <12): must list.
+        # cost 463: policy margin (2.0% awake) = max(10, ceil(2.0%*463)=10);
+        # recoup floor = max(2, ceil(0.5%*463)=3).  H=482 -> S=norm(481),
+        # net margin 9 (>=3, <10): must list.
         sup = self.make_sup(dry=True)
-        self._seed_steel(sup, high=483)
+        self._seed_steel(sup, high=482)
         s = sup._fresh_sell_price(2353)
-        self.assertEqual(econ_net(2353, s) - 463.0, 10)
-        self.assertLess(10, sup._policy_margin(463.0))
+        self.assertEqual(econ_net(2353, s) - 463.0, 9)
+        self.assertLess(9, sup._policy_margin(463.0))
         out = sup._relist_held(self.state, sup._offers(self.state))
         self.assertTrue(any("would relist" in a for a in out), out)
 

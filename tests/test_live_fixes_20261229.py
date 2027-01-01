@@ -274,12 +274,13 @@ class LogoutDelayTests(unittest.TestCase):
         self.assertEqual(wait_s, 0.0)
         self.assertTrue(newly)
 
-    def test_afk_watchdog_schedules_then_relogins_without_cycle(self):
+    def test_afk_watchdog_defers_relogin_until_offer_update_timer(self):
         sup = self._bare_sup()
         sup._prev_logged_in = True
-        sup._read_bridge_raw_for_wake = lambda: {
-            "loggedIn": False, "gameState": "LOGIN_SCREEN"}
-        sup._is_logged_out_state = lambda s: True
+        sup._afk_next_check_ts = 2000.0
+        state = {"loggedIn": False, "gameState": "LOGIN_SCREEN"}
+        sup._read_bridge_raw_for_wake = lambda: dict(state)
+        sup._is_logged_out_state = lambda s: s.get("loggedIn") is False
         sup._logged_out_trust_errors = lambda s: []
         calls = []
 
@@ -288,23 +289,26 @@ class LogoutDelayTests(unittest.TestCase):
             return ("relogged", {"loggedIn": True}, "ok")
 
         sup._attempt_relogin = fake_relogin
-        # First observation only schedules (no relogin click yet).
-        sup._afk_logout_watchdog(now=1000.0)
+        # Logout during the AFK wait: defer, never relogin/click.
+        self.assertEqual(sup._afk_logout_watchdog(now=1000.0), "deferred")
+        self.assertEqual(calls, [])
+        self.assertIsNone(sup._logout_relogin_at)
+        events = [e for e, _ in sup.audits]
+        self.assertEqual(events, ["afk_logout_relogin_deferred"])
+        self.assertTrue(any("relogin deferred until next offer update"
+                            in m for m in sup.logs), sup.logs)
+        # Still logged out much later (but before timer): still no relogin,
+        # and the deferred notice is logged only once.
+        self.assertIsNone(sup._afk_logout_watchdog(now=1999.0))
         self.assertEqual(calls, [])
         self.assertEqual([e for e, _ in sup.audits],
-                         ["afk_logout_relogin_scheduled"])
-        due = sup._logout_relogin_at
-        self.assertGreater(due, 1000.0)
-        self.assertLessEqual(due, 1120.0)
-        # Still waiting.
-        sup._afk_logout_watchdog(now=due - 1.0)
+                         ["afk_logout_relogin_deferred"])
+        # Back logged in during the wait clears the deferred state.
+        state["loggedIn"] = True
+        state["gameState"] = "LOGGED_IN"
+        sup._afk_logout_watchdog(now=2001.0)
+        self.assertFalse(sup._afk_logout_deferred_logged)
         self.assertEqual(calls, [])
-        # Due: relogs once and resets schedule; no trading cycle invoked.
-        sup._afk_logout_watchdog(now=due)
-        self.assertEqual(len(calls), 1)
-        self.assertIsNone(sup._logout_relogin_at)
-        self.assertIn("afk_logout_relogin_success",
-                      [e for e, _ in sup.audits])
 
 
 if __name__ == "__main__":

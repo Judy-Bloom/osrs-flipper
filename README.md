@@ -9,9 +9,11 @@ decisions. Python, Windows-first, dry-run by default.
 
 - **Main game mode is F2P only.** Only GE slots 1–3 (indexes 0–2) are
   usable, buys only (`f2p_only` is hard-forced `True` in main mode).
-  Offers are confirmed from **inventory cash only** — the bot never
-  withdraws from or deposits to the bank, and never clicks the GE-main
-  Collect button.
+  Offers are confirmed from **inventory cash only** - the bot never
+  withdraws from or deposits to the bank. The GE-main Collect button is
+  used only for fully completed offers (collecting to inventory after an
+  inventory-reserve/headroom check); cancelled offers still use offer-view
+  collection boxes.
 - **Optional Hardcore Worlds mode.** `--game-mode hardcore` (or
   `"game_mode": "hardcore"` in a per-instance config) targets a members
   Hardcore Worlds character: full **F2P + members** item universe, the
@@ -410,6 +412,65 @@ the shadow universe is not the live universe; pre-telemetry history has
 no candidate snapshots, so historical ranking divergence is unknown.
 
 ## Unattended behavior & health checks
+
+- **Vacation / unattended mode (`trade --live --unattended`)**: enables
+  the daily local-wall-clock schedule and automatic client recovery.
+  Schedule profile: **10:00-16:00 ACTIVE** (6h), **06:00-10:00 AFK**
+  (4h before), **16:00-20:00 AFK** (4h after), **20:00-06:00 SLEEP**
+  (10h). At the SLEEP start the scheduler issues the existing sleep
+  prep request (`sleep=request`); prep/turnover completes and writes
+  `sleep=ready` + `paused` at the safe boundary. At 06:00 the scheduler
+  auto-wakes only its own scheduled sleep (removes its pause/sleep
+  markers) and enters AFK; manual pause is respected and manual wake
+  during SLEEP holds the restored mode until the next boundary. Panic
+  and risk breakers are never auto-cleared. Individual flags:
+  `--daily-schedule`, `--client-recovery`; schedule clock fields and
+  bounds live in `Config` (`flipper/config.py`), no `config.json`
+  change required.
+- **Default world 418 at login**: `Config.default_world = 418` (no
+  `config.json` change needed). On relogin the login screen's
+  bottom-left world box is OCR-read; when it is not the default world
+  the world selector is opened, the list pages are read with a tiny
+  digit-template reader (`flipper/world_switcher.py`), the page
+  containing world 418 is found (clicking the verified next-page arrow
+  as needed), the target row is clicked, then Confirm. Legacy world 301
+  template selection remains only if `default_world` is disabled;
+  Hardcore mode still fails closed on the main-game switcher. The
+  current already-logged-in character is only moved to the default
+  world on the next relogin/startup; no forced logout is performed.
+- **Minimap GE reorientation**: after login on an UNKNOWN world view,
+  `flipper/minimap.py` locates the circular minimap and correlates a
+  north-up white octagon-wall template over its interior (icons move
+  and are ignored). When the octagon centre is offset from the player
+  centre, the bot left-clicks the minimap toward it (clamped inside the
+  safe 100 px map interior, never HUD orbs/border) and polls while
+  walking; bounded to 4 clicks and falls back to the existing
+  camera-raise + hover-verified booth/clerk search if the octagon is
+  absent, unreadable, or walking stalls.
+- **Automatic RuneLite reopen after close/update**: when the actual
+  RuneLite client window is missing (ignoring the tiny `RuneLite
+  Launcher` splash), Supervisor launches or reuses
+  `JagexLauncher.exe`, maximizes it, locates the yellow Play button by
+  colour-blob + OCR (`Play`) confirmation, clicks it through the normal
+  F9-aware InputController, waits for the real RuneLite client window,
+  and rebinds the GEClient/InputController. If the Bridge state left by
+  the old client looks stale/logged-in after a reopen, a bounded
+  recovery path runs the existing vision-verified login -> GE
+  navigation and waits for a fresh trusted Bridge snapshot before any
+  trading. Passwords/2FA are never typed; failures log/audit and retry
+  after `client_recovery_retry_s` (default 60s). F9 panic blocks all
+  recovery input.
+- **Bridge health rebaseline fix**: `Supervisor._maybe_rebaseline_stable_health`
+  now captures the clock after noting the observation; the old order
+  made `now < obs_last` true on every real advancing clock and reset the
+  stable-health timer each cycle, leaving a one-off cumulative
+  `writeFailures` increment stuck as untrusted. A persistent unchanged
+  spike now rebaselines after 60s of continuous eligible observations.
+- **Unlocked interactive desktop required**: Windows display timeout /
+  screensaver / lock screen makes screen capture black and input fail.
+  For unattended runs keep the session unlocked (powercfg AC standby/
+  monitor timeouts `0`, ScreenSaveActive `0`) or run in an unlocked VM
+  console session.
 
 On an idle-logout disconnect (both the white `[Ok]` and yellow
 `[Try again]` dialogs) the supervisor relogs in: saved-session

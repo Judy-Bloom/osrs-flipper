@@ -55,6 +55,16 @@ def _cfg(args) -> Config:
     game_mode = getattr(args, "game_mode", None)
     if game_mode:
         cfg.apply_game_mode(game_mode)
+    if getattr(args, "unattended", False):
+        cfg.daily_schedule_enabled = True
+        cfg.client_recovery_enabled = True
+    if getattr(args, "daily_schedule", False):
+        cfg.daily_schedule_enabled = True
+    if getattr(args, "client_recovery", False):
+        cfg.client_recovery_enabled = True
+    jagex_path = getattr(args, "jagex_launcher_path", None)
+    if jagex_path:
+        cfg.jagex_launcher_path = str(jagex_path)
     economics.set_market_mode(cfg.game_mode)
     ps.configure_bridge_account(getattr(cfg, "expected_account_hash", None),
                                 getattr(cfg, "expected_rsn", None))
@@ -1511,8 +1521,11 @@ def cmd_trade(cfg: Config, args) -> None:
         client = GEClient(cfg)
         try:
             if not client.open():
-                print("trade: RuneLite window not found; nothing sent")
-                return
+                if cfg.dry_run or not getattr(cfg, "client_recovery_enabled", False):
+                    print("trade: RuneLite window not found; nothing sent")
+                    return
+                print("trade: RuneLite window not found; unattended client "
+                      "recovery enabled - will reopen via Jagex Launcher")
             _sup_mode_kw = {}
             _mode_arg = getattr(args, "mode", None)
             if _mode_arg is not None:
@@ -1879,6 +1892,22 @@ def main() -> None:
     p.add_argument("--reset-breakers", action="store_true",
                    help="explicitly reset circuit breakers at startup (via "
                         "Supervisor.reset_breakers), then run per the other flags")
+    p.add_argument("--unattended", action="store_true",
+                   help="unattended vacation mode: enable the daily schedule "
+                        "(SLEEP 20:00-06:00, AFK 06:00-10:00, ACTIVE "
+                        "10:00-16:00, AFK 16:00-20:00 local) and automatic "
+                        "RuneLite reopen via the Jagex Launcher after a "
+                        "client close/update (live only; never handles "
+                        "passwords/2FA)")
+    p.add_argument("--daily-schedule", action="store_true",
+                   help="enable the daily mode schedule only (same profile "
+                        "as --unattended)")
+    p.add_argument("--client-recovery", action="store_true",
+                   help="enable automatic RuneLite reopen via the Jagex "
+                        "Launcher when the RuneLite window is missing")
+    p.add_argument("--jagex-launcher-path", default=None,
+                   help="optional explicit path to JagexLauncher.exe "
+                        "(default: auto-discover)")
     p = sub.add_parser("ensure-ge", help="deterministic login->GE state machine "
                        "(dry-run report unless --live; exits without starting the daemon)")
     _add_live_flags(p, subparser=True)

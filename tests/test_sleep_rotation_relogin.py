@@ -187,18 +187,19 @@ class _RotationFixture(unittest.TestCase):
                         actions)
         self.assertEqual(sup.audits, [])
 
-    def test_no_rotation_when_empty_slot_or_no_candidates_or_not_sell(self):
-        # Empty slot: _ranked must not even be called.
+    def test_rotation_eligible_matrix_and_ledger_less_buys(self):
+        # Even with one empty slot, an occupied slot whose resting margin
+        # is beaten by a sleep candidate is rotated to make room for it.
         sup = self._sup()
         self.set_offer(1, tss.empty_offer(1))
-
-        def boom(*a, **kw):
-            raise AssertionError("_ranked must not run when a slot is empty")
-        sup._ranked = boom
+        calls = []
+        self._fake_cancel(sup, calls)
         actions, _st, _o, _c, stop = sup._sleep_prep_rotate_slots(
             self.state, sup._offers(self.state), 2_000_000)
-        self.assertEqual(actions, [])
         self.assertFalse(stop)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0]["slot"], 0)
+        self.assertTrue(any("SLEEP rotate:" in a for a in actions))
 
         # No ranked candidates -> no action.
         sup = self._sup()
@@ -210,7 +211,8 @@ class _RotationFixture(unittest.TestCase):
         self.assertEqual(actions, [])
         self.assertEqual(calls, [])
 
-        # Only active buys -> none eligible.
+        # Active buys with no persisted plan/planned sell basis are
+        # skipped fail-closed (no plan -> no profit estimate -> no cancel).
         sup = self._sup(all_buying=True)
         calls = []
         self._fake_cancel(sup, calls)
@@ -218,7 +220,7 @@ class _RotationFixture(unittest.TestCase):
             self.state, sup._offers(self.state), 2_000_000)
         self.assertFalse(stop)
         self.assertEqual(calls, [])
-        self.assertTrue(any("no eligible resting sell" in a for a in actions))
+        self.assertTrue(any("no eligible resting sell/buy" in a for a in actions))
 
         # Disabled via 0 rotations.
         sup = self._sup(max_rotations=0)
@@ -238,6 +240,65 @@ class _RotationFixture(unittest.TestCase):
             self.state, sup._offers(self.state), 2_000_000)
         self.assertEqual(actions, [])
         self.assertEqual(calls, [])
+
+    def test_rotates_active_buys_with_planned_sell_plans_across_slots(self):
+        sup = self._sup(dry=False, max_rotations=3)
+        rows = [
+            (0, 1001, "Herring", 166, 180),
+            (1, 1002, "Earth", 100, 130),
+            (2, 1003, "Plank", 120, 150),
+        ]
+        for slot, iid, name, listed, planned in rows:
+            placed = tss.NOW_MS() - 600_000 + slot
+            o = tss.offer(slot, "BUYING", item_id=iid, name=name,
+                          listed=listed, total=1000, completed=0,
+                          placed_at=placed)
+            self.set_offer(slot, o)
+            sup.ledger.upsert_offer({
+                "slot": slot, "itemId": iid, "itemName": name,
+                "side": "buy", "listedPrice": listed,
+                "totalQuantity": 1000, "remainingQuantity": 1000,
+                "placedAt": placed, "state": "BUYING",
+                "plannedSellPrice": planned, "mode": "awake",
+            }, account=sup.account)
+        sup._ranked = lambda *a, **kw: [
+            SimpleNamespace(item_id=900 + n, name=f"Sleep {n}",
+                            margin=10, achievable_qty=1000,
+                            projected_profit_gp=90_000 - n * 10_000)
+            for n in range(3)
+        ]
+        calls = []
+        self._fake_cancel(sup, calls)
+        actions, _st, offers2, _c, stop = sup._sleep_prep_rotate_slots(
+            self.state, sup._offers(self.state), 2_000_000)
+        self.assertFalse(stop)
+        self.assertEqual(len(calls), 3, actions)
+        self.assertEqual(sorted(c[0]["slot"] for c in calls), [0, 1, 2])
+        self.assertTrue(all(o["state"] == "EMPTY" for o in offers2))
+        self.assertEqual([e for e, _ in sup.audits],
+                         ["sleep_slot_rotated"] * 3)
+
+    def test_recent_fill_deferral_after_first_rotation_is_reported(self):
+        sup = self._sup(max_rotations=3)
+        sup._ranked = lambda *a, **kw: [
+            SimpleNamespace(item_id=900 + n, name=f"Sleep {n}",
+                            margin=10, achievable_qty=1000,
+                            projected_profit_gp=50_000 - n * 10_000)
+            for n in range(3)
+        ]
+        calls = []
+        self._fake_cancel(sup, calls)
+        sup._recent_fill_deferral = (
+            lambda o, f=None, now=None:
+            {"ts": time.time()} if o.get("slot") in (1, 2) else None)
+        actions, _st, _o, _c, stop = sup._sleep_prep_rotate_slots(
+            self.state, sup._offers(self.state), 2_000_000)
+        self.assertFalse(stop)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0]["slot"], 0)
+        self.assertTrue(any(
+            "rotated 1 slot(s)" in a and "recent fill" in a
+            for a in actions), actions)
 
     def test_offer_changed_before_cancel_is_skipped(self):
         sup = self._sup()

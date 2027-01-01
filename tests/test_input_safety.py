@@ -380,6 +380,28 @@ class CaptureTests(unittest.TestCase):
         # The legacy entry point still exists with its old signature.
         self.assertTrue(callable(find_window))
 
+    def test_client_window_filter_skips_launcher_splash(self):
+        fake = FakeUser32()
+        # First visible RuneLite window in enumeration is the small
+        # RuneLite Launcher splash; the real client is the larger frame.
+        fake.titles[HWND] = "RuneLite - shrewd jude"
+        fake.rects[HWND] = (10, 10, 1435, 949)
+        fake.titles[OTHER] = "RuneLite Launcher"
+        fake.rects[OTHER] = (100, 100, 350, 480)
+        fake.enum_hwnds = [OTHER, HWND]
+        self.assertEqual(find_window_info("RuneLite", user32=fake).title,
+                         "RuneLite Launcher")
+        info = find_window_info(
+            "RuneLite", user32=fake,
+            exclude_title_substrings=("launcher", "splash"),
+            min_size=(400, 300), prefer_largest=True)
+        self.assertIsNotNone(info)
+        self.assertEqual(info.hwnd, HWND)
+        self.assertEqual(info.title, "RuneLite - shrewd jude")
+        self.assertIsNone(find_window_info(
+            "RuneLite", user32=fake,
+            exclude_title_substrings=("RuneLite", "launcher")))
+
     def test_bound_capture_follows_move_and_pins_expected_size(self):
         fake = FakeUser32()
         sct = FakeSct()

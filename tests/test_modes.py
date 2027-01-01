@@ -236,10 +236,62 @@ def _bare_sup(td, mode="awake"):
     sup._dash_update = lambda **kw: None
     sup._pause_dash_refresh = lambda phase: None
     sup._assert_not_panicked = lambda: None
+    sup._sleep_prep_boundary_check = lambda: (True, "test boundary trusted")
     return sup
 
 
 class SupervisorModeSwitchTests(unittest.TestCase):
+    def test_sleep_or_wake_wakes_immediately_on_mode_request(self):
+        with tempfile.TemporaryDirectory() as td:
+            sup = _bare_sup(td, mode="awake")
+            sup._poll_explicit = False
+            sup.client.input.dry_run = False
+            sup._read_bridge_raw_for_wake = lambda: {"loggedIn": True}
+            sup._board_fingerprint = lambda st: "same"
+            sup._timing_profile = lambda: None
+
+            def fail_sleep(_s):
+                raise AssertionError("should wake before sleeping")
+            sup._interruptible_sleep = fail_sleep
+            mpath = sup._mode_marker_path()
+            mpath.parent.mkdir(parents=True, exist_ok=True)
+            mpath.write_text("afk", encoding="utf-8")
+            self.assertEqual(sup._pending_mode_request(), MODE_AFK)
+            sup._sleep_or_wake(10.0)
+
+    def test_dashboard_shows_pending_mode_request_immediately(self):
+        snap = {
+            "now": NOW, "start_ts": NOW - 3600, "mode": "active",
+            "rsn": "Tester", "world": 301, "coins": 1234567,
+            "equity": 2000000, "committed": 0,
+            "held_basis_gp": 0, "held_stacks": 0,
+            "probe_spend": 0, "probe_cap": 2000, "probe_rows": 0,
+            "pnl_run": 0, "pnl_session": 0, "session_start_ts": NOW,
+            "slots": [{"slot": 0, "state": "EMPTY"},
+                      {"slot": 1, "state": "EMPTY"},
+                      {"slot": 2, "state": "EMPTY"}],
+            "status": "RUNNING", "breaker_reason": "", "cycle_count": 4,
+            "pin_ok": True, "phase": "cycle", "run_id": "run-test",
+        }
+        d = Dashboard(stream=io.StringIO(), color=False,
+                      start_ts=NOW - 3600, refresh_s=0,
+                      mode_request_fn=lambda: "afk")
+        with mock.patch("flipper.dashboard.shutil.get_terminal_size",
+                        return_value=(118, 32)):
+            plain = re.sub(r"\x1b\[[0-9;]*m", "", d.render(snap, now=NOW))
+        self.assertIn("mode ACTIVE", plain)
+        self.assertIn("AFK requested…", plain)
+        self.assertIn("applying at next safe cycle boundary", plain)
+        self.assertIn("[F AFK]", plain)
+        # Once the daemon consumes the marker, the pending text disappears.
+        d2 = Dashboard(stream=io.StringIO(), color=False,
+                       start_ts=NOW - 3600, refresh_s=0,
+                       mode_request_fn=lambda: None)
+        with mock.patch("flipper.dashboard.shutil.get_terminal_size",
+                        return_value=(118, 32)):
+            plain2 = re.sub(r"\x1b\[[0-9;]*m", "", d2.render(snap, now=NOW))
+        self.assertNotIn("AFK requested", plain2)
+
     def test_sync_consumes_mode_request_and_switches_profile(self):
         with tempfile.TemporaryDirectory() as td:
             sup = _bare_sup(td, mode="awake")

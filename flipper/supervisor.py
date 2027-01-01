@@ -51,6 +51,7 @@ import sys
 import tempfile
 import time
 import traceback
+from datetime import datetime
 from pathlib import Path
 
 from .config import Config
@@ -80,7 +81,7 @@ BANK_STANDDOWN_DURATIONS = {
     "bank_close_failed": 120.0,
 }
 BANK_SAFETY_REASONS = frozenset(BANK_STANDDOWN_DURATIONS)
-from .strategy import fresh_side_price, quote, rank
+from .strategy import fresh_side_price, human_buy_qty, quote, rank
 from .seasonality import sleep_windows_from_cfg, window_flows_from_rows
 
 USABLE_SLOTS = (0, 1, 2)
@@ -234,9 +235,21 @@ class Supervisor:
                                 expected_rsn=expected_rsn)
         self.coins_reader = lambda state=None: ps.ge_bridge_inventory_coins(state)
 
+        self._accounting_incomplete = False
+        self._held_lots_read_failed = False
+        # Optional verified GE buy-limit family resolver: callable(item_id)
+        # -> iterable of family item ids (or None).  None = item-only.
+        self.buy_limit_family_provider = None
         self._health_baseline: dict | None = None
         self._health_spike_sig = None
         self._health_spike_since: float | None = None
+        # Unchanged-since tracking for the raw health snapshot, fed by
+        # every Bridge read (including AFK-wait watchdog polls) so the
+        # 60s stable-health rebaseline counts real stability time even
+        # when the spike happened while the daemon was in AFK wait.
+        self._health_obs_sig = None
+        self._health_obs_since: float | None = None
+        self._health_obs_last_ts: float | None = None
         self._last_bridge_signatures: dict[int, tuple] = {}
         self._prev_logged_in: bool | None = None
         # In-memory dry-run flat timers + phantom held-lot miss counts
@@ -298,6 +311,9 @@ class Supervisor:
         self._logout_relogin_at: float | None = None
         self._logout_seen_ts: float | None = None
         self._logout_logged = False
+        # AFK wait: logout notice is logged once; relogin is deferred
+        # until the next offer-update timer expires.
+        self._afk_logout_deferred_logged = False
         self._timing_obj = None
 
         # Lazy logging/audit (created on first write in run(), so unit
@@ -315,12 +331,26 @@ class Supervisor:
         self._pause_file = None
         self._sleep_file = None
         self._sleep_prep_active = False
+        self._sleep_prep_request_seen = False
         self._sleep_return_mode = None
         self._sleep_armed = False
         # Live console mode-switch marker override + AFK cadence/dash state.
         self._mode_file = None
         self._afk_next_check_ts = None
+        # Unattended daily schedule overrides + state (tests may override
+        # these marker paths/clock).  Default paths live under debug_dir.
+        self._schedule_sleep_file = None
+        self._schedule_override_file = None
+        self._schedule_clock = None
+        self._schedule_auto_resumed = False
+        self._schedule_error_logged = False
+        # Client-update recovery via Jagex Launcher (lazy helper).
+        self._client_recovery_obj = None
+        self._client_recovery_next_at = 0.0
+        self._post_client_recovery_until = 0.0
         self._last_dash_snapshot = None
+        self._last_action_log_at: dict[str, float] = {}
+        self._operator_controls_ready = True
 
         self._install_buy_hook()
         try:
@@ -684,6 +714,8 @@ class Supervisor:
             ids = []
         out = {}
         for iid in ids:
+            if self._operator_stop_requested():
+                break
             try:
                 stats = self._sleep_flow_history(iid, now=now)
             except PanicHalt:
@@ -795,7 +827,8 @@ class Supervisor:
                              run_id=getattr(self, "_run_id", None),
                              redirect_stdout=True,
                              paused_fn=self._pause_active,
-                             sleep_state_fn=self._sleep_ui_state)
+                             sleep_state_fn=self._sleep_ui_state,
+                             mode_request_fn=self._pending_mode_request)
             handler = DashboardLogHandler(dash)
             for h in list(getattr(logger, "handlers", []) or []):
                 if isinstance(h, DashboardLogHandler):
@@ -843,17 +876,64 @@ class Supervisor:
         control = None
         try:
             from .console_pause import ConsolePauseControl
+
+            def _dash_note(text):
+                try:
+                    add = getattr(dash, "add_activity", None)
+                    if callable(add):
+                        add(text, level="INFO", ts=time.time())
+                except Exception:
+                    pass
+                try:
+                    redraw = getattr(dash, "request_redraw", None)
+                    if callable(redraw):
+                        redraw()
+                except Exception:
+                    pass
+
+            def _on_toggle_ack(result):
+                if result == "paused":
+                    _dash_note("PAUSE requested — applying at next safe "
+                               "cycle boundary (resting offers untouched)")
+                elif result == "resumed":
+                    _dash_note("RESUME requested from live console")
+                else:
+                    _dash_note(f"PAUSE key: {result}")
+
+            def _on_sleep_ack(result):
+                if result == "sleep_requested":
+                    _dash_note("SLEEP requested — prep cycle then pause")
+                elif result == "sleep_cancelled":
+                    _dash_note("SLEEP request cancelled from live console")
+                elif result == "sleep_woken":
+                    _dash_note("SLEEP wake requested from live console")
+                else:
+                    _dash_note(f"SLEEP key: {result}")
+                try:
+                    redraw = getattr(dash, "request_redraw", None)
+                    if callable(redraw):
+                        redraw()
+                except Exception:
+                    pass
+
+            def _on_mode_ack(result):
+                label = ("ACTIVE" if result == "mode_active"
+                         else "AFK" if result == "mode_afk"
+                         else str(result or "MODE").upper())
+                _dash_note(f"MODE: {label} requested from live console — "
+                           f"applying at next safe cycle boundary")
+
             control = ConsolePauseControl(
                 self._pause_file_path(),
                 get_button_rect=getattr(dash, "get_button_rect", None),
-                on_toggle=getattr(dash, "request_redraw", None),
+                on_toggle=_on_toggle_ack,
                 sleep_marker_path=self._sleep_marker_path(),
                 get_sleep_button_rect=getattr(dash, "get_sleep_button_rect", None),
-                on_sleep=getattr(dash, "request_redraw", None),
+                on_sleep=_on_sleep_ack,
                 mode_marker_path=self._mode_marker_path(),
                 get_mode_button_rects=getattr(
                     dash, "get_mode_button_rects", None),
-                on_mode=getattr(dash, "request_redraw", None),
+                on_mode=_on_mode_ack,
             )
             if control.start():
                 self._pause_control_obj = control
@@ -1143,9 +1223,10 @@ class Supervisor:
         except Exception:
             pass
 
-    def _dash_set_phase(self, phase, next_check_ts=None) -> None:
-        """Patch phase / AFK next-check on the cached dashboard snapshot
-        without touching trading/Bridge state (best-effort, never raises)."""
+    def _dash_set_phase(self, phase, next_check_ts=None, mode=None) -> None:
+        """Patch phase / AFK next-check / confirmed mode on the cached
+        dashboard snapshot without touching trading/Bridge state
+        (best-effort, never raises)."""
         try:
             dash = getattr(self, "_dashboard_obj", None)
             snap = getattr(self, "_last_dash_snapshot", None)
@@ -1156,6 +1237,9 @@ class Supervisor:
                 updated["phase"] = phase
             if next_check_ts is not None:
                 updated["next_check_ts"] = next_check_ts
+            if mode is not None:
+                updated["mode"] = mode
+                updated["next_check_ts"] = None
             self._last_dash_snapshot = updated
             dash.update(updated)
         except PanicHalt:
@@ -1295,6 +1379,7 @@ class Supervisor:
         self._logout_relogin_at = None
         self._logout_seen_ts = None
         self._logout_logged = False
+        self._afk_logout_deferred_logged = False
 
     def _logout_relogin_gate(self, now: float | None = None):
         """Schedule one humanized away delay after idle logout.
@@ -1337,6 +1422,33 @@ class Supervisor:
         except Exception:
             return False
 
+    def _operator_stop_requested(self) -> bool:
+        """True when a console operator control appeared mid-cycle and
+        this cycle must stop before starting its next high-level action.
+
+        Atomic GE flows already in progress always finish safely; this
+        helper is checked only between flows (and inside ranking loops).
+        During sleep prep the active ``request`` sleep marker is expected;
+        a manual pause, a mode switch, or cancelling the sleep request
+        (marker removed) still stops the prep at the next safe point.
+        Bare/test instances without full init never preempt from files.
+        """
+        if not getattr(self, "_operator_controls_ready", False):
+            return False
+        try:
+            if self._pause_active():
+                return True
+            if self._mode_request_pending():
+                return True
+            st = self._sleep_marker_state()
+            if getattr(self, "_sleep_prep_active", False):
+                if getattr(self, "_sleep_prep_request_seen", False):
+                    return st is None
+                return False
+            return st is not None
+        except Exception:
+            return False
+
     # -- live console mode switching (ACTIVE / AFK / SLEEP) ------------------
     def _mode_marker_path(self) -> Path:
         """Operator mode-request marker: ``<debug_dir>/mode``.
@@ -1360,6 +1472,24 @@ class Supervisor:
             return self._mode_marker_path().exists()
         except Exception:
             return False
+
+    def _pending_mode_request(self):
+        """Return canonical pending console mode request (``awake``/``afk``)
+        without consuming the marker; None when absent/unreadable/unknown.
+        Used only for immediate dashboard acknowledgment."""
+        try:
+            path = self._mode_marker_path()
+            if not path.exists():
+                return None
+            text = path.read_text(encoding="utf-8", errors="ignore").strip().lower()
+            if not text:
+                return None
+            target = normalize_mode(text)
+        except Exception:
+            return None
+        if target in (MODE_ACTIVE, MODE_AFK):
+            return target
+        return None
 
     def _consume_mode_request(self):
         """Read + remove the console mode request; return canonical
@@ -1432,6 +1562,11 @@ class Supervisor:
                               to_mode=target, source="console")
         except Exception:
             pass
+        try:
+            self._dash_set_phase(f"mode {mode_label(target)} active",
+                                 mode=target)
+        except Exception:
+            pass
         return True
 
     def _afk_interval_s(self) -> float:
@@ -1454,13 +1589,16 @@ class Supervisor:
         """Sleep up to ``seconds`` between AFK check cycles.
 
         Returns True when the full interval elapsed, False when woken
-        early by an operator pause, a sleep request, or a mode request.
-        Does not poll the Bridge board (no fill-chasing) and never sends
-        UI input; PanicHalt propagates from every slice.
+        early by an operator pause, a sleep request, a mode request, a
+        scheduled mode boundary, or a missing RuneLite window (when
+        unattended client recovery is enabled).  Does not poll the
+        Bridge board (no fill-chasing) and never sends UI input;
+        PanicHalt propagates from every slice.
         """
         deadline = time.monotonic() + max(0.0, float(seconds or 0.0))
         poll = max(0.05, float(poll_s or 0.5))
         next_login_check = 0.0
+        next_win_check = 0.0
         while True:
             self._assert_not_panicked()
             try:
@@ -1472,12 +1610,22 @@ class Supervisor:
                 raise
             except Exception:
                 pass
+            if time.monotonic() >= next_win_check:
+                next_win_check = time.monotonic() + 2.0
+                try:
+                    if (self._client_recovery_enabled()
+                            and not self._client_window_present()):
+                        return False
+                except PanicHalt:
+                    raise
+                except Exception:
+                    pass
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return True
-            # Light login-only watchdog during AFK waits: if the session
-            # idle-logs out, schedule/perform the humanized <=120s relogin
-            # without running a trading cycle or polling offers.
+            # AFK wait logout detector: if the session idle-logs out,
+            # log/audit the deferred relogin here but send NO input --
+            # relogin waits for the offer-update timer to expire.
             try:
                 if (not getattr(self, "_dry_run", True)
                         and getattr(self, "mode", MODE_ACTIVE) == MODE_AFK
@@ -1494,9 +1642,15 @@ class Supervisor:
             self._interruptible_sleep(min(poll, remaining))
 
     def _afk_logout_watchdog(self, now: float | None = None):
-        """AFK-wait login watchdog: keep resting offers alive after an
-        idle logout, but with the humanized <=2min away delay and no
-        trading/offer cycle (stays in AFK wait)."""
+        """AFK-wait logout detector: NEVER relogin during the AFK wait.
+
+        Operator rule (2026-12-29): in AFK mode, if the session logs out
+        during the 30-60m offer-update wait, stay logged out until the
+        offer-update timer expires. The cycle that begins at timer expiry
+        performs the relogin (and only then updates offers). This method
+        only detects/logs/audits the deferred logout once; it sends no
+        input and schedules no humanized disconnect cooldown.
+        """
         try:
             if getattr(self, "_halt_live_input", False):
                 return None
@@ -1504,7 +1658,8 @@ class Supervisor:
             if not isinstance(state, dict) or not state:
                 return None
             if state.get("loggedIn") is True:
-                if getattr(self, "_logout_relogin_at", None) is not None:
+                if getattr(self, "_logout_relogin_at", None) is not None \
+                        or getattr(self, "_afk_logout_deferred_logged", False):
                     self._reset_logout_relogin_state()
                 return None
             if not self._is_logged_out_state(state):
@@ -1514,46 +1669,31 @@ class Supervisor:
                     return None
             except Exception:
                 return None
-            now_f = time.time() if now is None else float(now)
-            ready, wait_s, newly = self._logout_relogin_gate(now=now_f)
-            if newly:
-                self._prev_logged_in = False
-                try:
-                    self._log_msg(
-                        f"AFK: logged out - relogin scheduled in "
-                        f"~{math.ceil(wait_s)}s (humanized away delay, "
-                        f"<=120s); staying in AFK wait")
-                    self._audit_event(
-                        "afk_logout_relogin_scheduled",
-                        delay_s=round(wait_s, 1))
-                except Exception:
-                    pass
-            if not ready:
+            # No scheduled away-delay relogin may survive into the wait.
+            if getattr(self, "_logout_relogin_at", None) is not None:
+                self._logout_relogin_at = None
+                self._logout_seen_ts = None
+                self._logout_logged = False
+            if getattr(self, "_afk_logout_deferred_logged", False):
                 return None
+            self._afk_logout_deferred_logged = True
+            self._prev_logged_in = False
+            deadline = getattr(self, "_afk_next_check_ts", None)
             try:
-                status, _fresh, msg = self._attempt_relogin()
-            except PanicHalt:
-                raise
-            except Exception as e:
-                status, _fresh, msg = "failed", None, repr(e)
-            self._reset_logout_relogin_state()
-            if status == "relogged":
-                self._prev_logged_in = False
-                try:
-                    self._log_msg(
-                        "AFK: relogin succeeded while waiting - resting "
-                        "offers can keep filling; staying in AFK wait "
-                        "(no trading cycle)")
-                    self._audit_event("afk_logout_relogin_success")
-                except Exception:
-                    pass
-            elif status == "failed":
-                try:
-                    self._log_msg(f"AFK: relogin failed while waiting - {msg}")
-                    self._audit_event("afk_logout_relogin_failed")
-                except Exception:
-                    pass
-            return status
+                when = (time.strftime("%H:%M", time.localtime(float(deadline)))
+                        if deadline else "next offer update")
+            except Exception:
+                when = "next offer update"
+            try:
+                self._log_msg(
+                    "AFK: logged out - relogin deferred until next offer "
+                    f"update timer ({when}); staying logged out during AFK wait")
+                self._audit_event(
+                    "afk_logout_relogin_deferred",
+                    next_check_ts=(float(deadline) if deadline else None))
+            except Exception:
+                pass
+            return "deferred"
         except PanicHalt:
             raise
         except Exception:
@@ -1561,8 +1701,17 @@ class Supervisor:
 
     def _afk_sleep_until_next_check(self) -> None:
         """AFK inter-cycle wait: one randomized 30-60m gap, waking early
-        on operator pause/sleep/mode controls, with dashboard countdown."""
+        on operator pause/sleep/mode controls or a scheduled boundary,
+        with dashboard countdown."""
         delay = self._afk_interval_s()
+        try:
+            sched_s = self._schedule_seconds_until_next_transition()
+            if sched_s is not None:
+                delay = min(delay, max(0.0, float(sched_s)))
+        except Exception:
+            pass
+        if delay <= 0:
+            return
         deadline_epoch = time.time() + delay
         self._afk_next_check_ts = deadline_epoch
         hhmm = time.strftime("%H:%M", time.localtime(deadline_epoch))
@@ -1572,6 +1721,7 @@ class Supervisor:
             self._afk_wait(delay)
         finally:
             self._afk_next_check_ts = None
+            self._afk_logout_deferred_logged = False
 
     def _inter_cycle_wait(self) -> None:
         """Wait between cycles: AFK uses its sparse 30-60m cadence;
@@ -1582,6 +1732,625 @@ class Supervisor:
             return
         self._sleep_or_wake(self._next_poll_s(),
                             wake_fp=getattr(self, "_board_fp_end", None))
+
+    # -- unattended daily schedule + client recovery ------------------------
+    def _unattended_state_dir(self) -> Path:
+        debug_dir = getattr(getattr(self, "cfg", None), "debug_dir", None)
+        if debug_dir:
+            return Path(debug_dir)
+        return (Path(tempfile.gettempdir())
+                / f"flipper-bare-{os.getpid()}-{id(self)}")
+
+    def _schedule_sleep_marker_path(self) -> Path:
+        override = getattr(self, "_schedule_sleep_file", None)
+        if override:
+            return Path(override)
+        return self._unattended_state_dir() / "schedule_sleep"
+
+    def _schedule_override_path(self) -> Path:
+        override = getattr(self, "_schedule_override_file", None)
+        if override:
+            return Path(override)
+        return self._unattended_state_dir() / "schedule_override"
+
+    def _schedule_sleep_marker_exists(self) -> bool:
+        try:
+            return self._schedule_sleep_marker_path().exists()
+        except Exception:
+            return False
+
+    def _write_schedule_sleep_marker(self) -> None:
+        try:
+            p = self._schedule_sleep_marker_path()
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(str(time.time()), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _clear_schedule_sleep_marker(self) -> None:
+        try:
+            self._schedule_sleep_marker_path().unlink()
+        except FileNotFoundError:
+            pass
+        except Exception:
+            pass
+
+    def _schedule_clear_override(self) -> None:
+        try:
+            self._schedule_override_path().unlink()
+        except FileNotFoundError:
+            pass
+        except Exception:
+            pass
+
+    def _schedule_read_override(self):
+        try:
+            p = self._schedule_override_path()
+            if not p.exists():
+                return None
+            import json as _json
+            data = _json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+            mode = normalize_mode(data.get("mode"))
+            until = float(data.get("until") or 0.0)
+            if mode not in (MODE_ACTIVE, MODE_AFK) or until <= 0:
+                return None
+            return (mode, until)
+        except Exception:
+            return None
+
+    def _schedule_write_override(self, mode: str, until_ts: float) -> None:
+        try:
+            import json as _json
+            p = self._schedule_override_path()
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(_json.dumps({
+                "mode": normalize_mode(mode),
+                "until": float(until_ts),
+            }), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _daily_schedule_enabled(self) -> bool:
+        try:
+            return getattr(self.cfg, "daily_schedule_enabled", False) is True
+        except Exception:
+            return False
+
+    def _get_daily_schedule(self):
+        obj = getattr(self, "_daily_schedule_obj", None)
+        if obj is not None:
+            return obj
+        from .schedule import DailySchedule
+        obj = DailySchedule.from_config(self.cfg)
+        self._daily_schedule_obj = obj
+        return obj
+
+    def _schedule_now_dt(self) -> datetime:
+        clock = getattr(self, "_schedule_clock", None)
+        if callable(clock):
+            val = clock()
+        else:
+            val = datetime.now()
+        if isinstance(val, (int, float)):
+            return datetime.fromtimestamp(float(val))
+        if isinstance(val, datetime):
+            return val
+        return datetime.now()
+
+    def _schedule_seconds_until_next_transition(self) -> float | None:
+        if not self._daily_schedule_enabled():
+            return None
+        try:
+            sched = self._get_daily_schedule()
+            now = self._schedule_now_dt()
+            return float(sched.seconds_until_next_transition(now))
+        except Exception:
+            return None
+
+    def _schedule_switch_mode(self, target: str, reason: str,
+                              event: str = "schedule_mode_changed") -> None:
+        current = getattr(self, "mode", MODE_ACTIVE) or MODE_ACTIVE
+        self.mode = target
+        self._afk_next_check_ts = None
+        try:
+            self._candidates = None
+            self._candidates_at = 0.0
+        except Exception:
+            pass
+        try:
+            self._log_msg(
+                f"SCHEDULE: {reason} - mode {mode_label(current)} -> "
+                f"{mode_label(target)}")
+            self._audit_event(event, from_mode=current, to_mode=target,
+                              reason=reason)
+        except Exception:
+            pass
+        try:
+            self._dash_set_phase(f"schedule: {mode_label(target)}",
+                                 mode=target)
+        except Exception:
+            pass
+
+    def _schedule_record_manual_sleep_override(self) -> None:
+        """After a manual resume during a scheduled SLEEP window, keep the
+        restored mode until the next scheduled boundary instead of
+        immediately re-entering sleep."""
+        try:
+            if not self._schedule_sleep_marker_exists():
+                return
+            self._clear_schedule_sleep_marker()
+            if not self._daily_schedule_enabled():
+                return
+            sched = self._get_daily_schedule()
+            now = self._schedule_now_dt()
+            if sched.mode_at(now) != MODE_SLEEP:
+                return
+            cur = getattr(self, "mode", MODE_AFK) or MODE_AFK
+            if cur not in (MODE_ACTIVE, MODE_AFK):
+                cur = MODE_AFK
+            nxt = sched.next_transition(now)
+            self._schedule_write_override(cur, nxt.at.timestamp())
+            try:
+                self._log_msg(
+                    "SCHEDULE: sleep ended manually during SLEEP window - "
+                    f"holding {mode_label(cur)} until {nxt.at:%H:%M}")
+                self._audit_event("schedule_sleep_manual_override",
+                                  mode=cur, until=nxt.at.isoformat())
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    def _schedule_tick(self, now=None, startup=False) -> str | None:
+        """Apply one wall-clock schedule transition at a safe boundary.
+
+        Handles SLEEP request/prep ownership, auto-wake to AFK at the end
+        of the SLEEP window, and ACTIVE/AFK switches.  Manual pause is
+        respected (no schedule sleep prep starts while a manual pause is
+        active).  Panic/risk breakers are never touched.
+        """
+        if not self._daily_schedule_enabled():
+            return None
+        try:
+            sched = self._get_daily_schedule()
+        except Exception as exc:
+            if not getattr(self, "_schedule_error_logged", False):
+                self._schedule_error_logged = True
+                try:
+                    self._log_msg(f"SCHEDULE: invalid schedule config: {exc}")
+                    self._audit_event("schedule_config_error", error=repr(exc))
+                except Exception:
+                    pass
+            return None
+        if now is None:
+            now = self._schedule_now_dt()
+        elif isinstance(now, (int, float)):
+            now = datetime.fromtimestamp(float(now))
+        if not isinstance(now, datetime):
+            return None
+        target = sched.mode_at(now)
+        current = getattr(self, "mode", MODE_ACTIVE) or MODE_ACTIVE
+        marker = self._schedule_sleep_marker_exists()
+        sleep_state = self._sleep_marker_state()
+        paused = self._pause_active()
+        prep_active = bool(getattr(self, "_sleep_prep_active", False))
+        # A manual sleep window override (after manual wake) holds the
+        # restored ACTIVE/AFK mode until the next scheduled boundary.
+        ov = self._schedule_read_override()
+        if ov is not None:
+            ov_mode, ov_until = ov
+            if now.timestamp() < float(ov_until):
+                if target == MODE_SLEEP:
+                    if current != ov_mode:
+                        self._schedule_switch_mode(
+                            ov_mode,
+                            f"holding manual override until "
+                            f"{datetime.fromtimestamp(float(ov_until)):%H:%M}",
+                            event="schedule_override_mode")
+                    return "override"
+            else:
+                self._schedule_clear_override()
+
+        if target == MODE_SLEEP:
+            if not marker:
+                if paused:
+                    return None  # manual pause: respected
+                if sleep_state is not None:
+                    # A manual sleep request/ready session without our
+                    # ownership marker is left to the operator flow.
+                    return None
+                self._write_schedule_sleep_marker()
+                marker = True
+                self._schedule_clear_override()
+                if prep_active:
+                    return "sleep_prepping"
+                try:
+                    sp = self._sleep_marker_path()
+                    sp.parent.mkdir(parents=True, exist_ok=True)
+                    sp.write_text("request", encoding="utf-8")
+                except Exception as exc:
+                    self._log_msg(f"SCHEDULE: failed to write sleep request: "
+                                  f"{exc!r}")
+                    self._audit_event("schedule_sleep_request_failed",
+                                      error=repr(exc))
+                    return None
+                try:
+                    self._log_msg(
+                        f"SCHEDULE: {now:%H:%M} SLEEP window began - "
+                        f"requesting overnight prep ({sched.summary()})")
+                    self._audit_event("schedule_sleep_prep_requested",
+                                      time=now.isoformat())
+                except Exception:
+                    pass
+                try:
+                    self._dash_set_phase("schedule: SLEEP prep requested",
+                                         mode=MODE_SLEEP)
+                except Exception:
+                    pass
+                return "sleep_requested"
+            # Scheduled sleep ownership marker exists.
+            if prep_active:
+                if current != MODE_SLEEP:
+                    self.mode = MODE_SLEEP
+                return "sleep_prepping"
+            if paused:
+                if current != MODE_SLEEP:
+                    self.mode = MODE_SLEEP
+                    try:
+                        self._candidates = None
+                        self._candidates_at = 0.0
+                    except Exception:
+                        pass
+                return "sleep_paused"
+            if sleep_state == "request":
+                return None
+            if sleep_state == "ready":
+                # Ready sleep without the pause marker: manually woken or
+                # stale.  Do not immediately re-enter sleep.
+                self._clear_schedule_sleep_marker()
+                ov_mode = current if current in (MODE_ACTIVE, MODE_AFK) else MODE_AFK
+                nxt = sched.next_transition(now)
+                self._schedule_write_override(ov_mode, nxt.at.timestamp())
+                try:
+                    self._log_msg(
+                        "SCHEDULE: scheduled sleep was ended manually - "
+                        f"holding {mode_label(ov_mode)} until {nxt.at:%H:%M}")
+                    self._audit_event("schedule_sleep_manual_override",
+                                      mode=ov_mode, until=nxt.at.isoformat())
+                except Exception:
+                    pass
+                return "manual_override"
+            if sleep_state is None:
+                if current == MODE_SLEEP:
+                    try:
+                        sp = self._sleep_marker_path()
+                        sp.parent.mkdir(parents=True, exist_ok=True)
+                        sp.write_text("request", encoding="utf-8")
+                    except Exception:
+                        return None
+                    try:
+                        self._audit_event("schedule_sleep_prep_requested",
+                                          time=now.isoformat())
+                    except Exception:
+                        pass
+                    return "sleep_requested"
+                self._clear_schedule_sleep_marker()
+                ov_mode = current if current in (MODE_ACTIVE, MODE_AFK) else MODE_AFK
+                nxt = sched.next_transition(now)
+                self._schedule_write_override(ov_mode, nxt.at.timestamp())
+                try:
+                    self._log_msg(
+                        "SCHEDULE: sleep request cancelled during SLEEP "
+                        f"window - holding {mode_label(ov_mode)} until "
+                        f"{nxt.at:%H:%M}")
+                    self._audit_event("schedule_sleep_manual_override",
+                                      mode=ov_mode, until=nxt.at.isoformat())
+                except Exception:
+                    pass
+                return "manual_override"
+            return None
+
+        # Target is ACTIVE or AFK.
+        if marker:
+            if prep_active:
+                # Never interrupt a prep cycle mid-flow; next boundary
+                # check handles it (window is 10h, so this is only a
+                # near-boundary start edge case).
+                return None
+            if paused:
+                try:
+                    self._pause_file_path().unlink()
+                except Exception:
+                    pass
+            if sleep_state is not None:
+                try:
+                    self._end_sleep_session(
+                        "SCHEDULE: SLEEP window ended - auto-waking; "
+                        "resting offers remain untouched")
+                except Exception:
+                    pass
+            else:
+                self._sleep_prep_active = False
+                self._sleep_armed = False
+                self._sleep_return_mode = None
+                self._sleep_prep_request_seen = False
+            self._clear_schedule_sleep_marker()
+            self._schedule_clear_override()
+            self._sleep_armed = False
+            if getattr(self, "mode", MODE_ACTIVE) != target:
+                self._schedule_switch_mode(
+                    target, f"{now:%H:%M} SLEEP window ended - auto-wake",
+                    event="schedule_sleep_wake")
+            else:
+                try:
+                    self._audit_event("schedule_sleep_wake",
+                                      from_mode=MODE_SLEEP, to_mode=target,
+                                      reason="SLEEP window ended")
+                except Exception:
+                    pass
+            self._schedule_auto_resumed = True
+            try:
+                self._log_msg(
+                    f"SCHEDULE: {now:%H:%M} SLEEP window ended - auto-woke "
+                    f"into {mode_label(target)}")
+                self._audit_event("schedule_sleep_auto_resumed",
+                                  mode=target, time=now.isoformat())
+            except Exception:
+                pass
+            try:
+                self._dash_set_phase(f"schedule: auto-woke {mode_label(target)}",
+                                     mode=target)
+            except Exception:
+                pass
+            return "sleep_wake"
+        if sleep_state is not None and not marker:
+            # Manual sleep/session without schedule ownership: leave it
+            # alone (operator controls it via console/CLI).
+            return None
+        if current != target:
+            self._schedule_switch_mode(
+                target, f"{now:%H:%M} daily schedule",
+                event="schedule_mode_changed")
+            return "mode_changed"
+        return None
+
+    def _client_recovery_enabled(self) -> bool:
+        try:
+            if getattr(self.cfg, "client_recovery_enabled", False) is not True:
+                return False
+            return not bool(self._dry_run)
+        except Exception:
+            return False
+
+    def _client_window_present(self) -> bool:
+        probe = getattr(self, "_client_window_probe", None)
+        if callable(probe):
+            try:
+                return bool(probe())
+            except Exception:
+                return False
+        try:
+            from .capture import find_window_info, window_info
+            title = str(getattr(self.cfg, "window_title_contains", "RuneLite")
+                        or "RuneLite")
+            client = getattr(self, "client", None)
+            bound = getattr(client, "hwnd", None)
+            if bound:
+                info = window_info(bound)
+                if info is None:
+                    return False
+                low = str(info.title or "").lower()
+                if title.lower() not in low or "launcher" in low:
+                    return False
+                if info.rect[2] < 400 or info.rect[3] < 300:
+                    return False
+                return True
+            return find_window_info(
+                title, exclude_title_substrings=("launcher", "splash"),
+                min_size=(400, 300), prefer_largest=True) is not None
+        except TypeError:
+            try:
+                return find_window_info(title) is not None
+            except Exception:
+                return False
+        except Exception:
+            return False
+
+    def _get_client_recovery(self):
+        obj = getattr(self, "_client_recovery_obj", None)
+        if obj is not None:
+            return obj
+        from .client_recovery import ClientRecovery
+
+        def _panic_latched():
+            try:
+                self._assert_not_panicked()
+                return False
+            except PanicHalt:
+                return True
+            except Exception:
+                return False
+
+        obj = ClientRecovery(
+            self.cfg,
+            log_fn=self._log_msg,
+            audit_fn=self._audit_event,
+            panic_latched_fn=_panic_latched,
+        )
+        self._client_recovery_obj = obj
+        return obj
+
+    def _client_recovery_tick(self, now=None) -> bool:
+        """Ensure a RuneLite window exists; reopen via Jagex Launcher if
+        enabled and missing.  Returns True when a window is present."""
+        if not self._client_recovery_enabled():
+            return False
+        if self._client_window_present():
+            return True
+        now_f = time.time() if now is None else float(now)
+        next_at = float(getattr(self, "_client_recovery_next_at", 0.0) or 0.0)
+        if now_f < next_at:
+            return False
+        try:
+            rec = self._get_client_recovery()
+            ok = bool(rec.ensure_client())
+        except PanicHalt:
+            raise
+        except Exception as exc:
+            try:
+                self._log_msg(f"CLIENT: recovery error: {exc!r}")
+                self._audit_event("client_recovery_error", error=repr(exc))
+            except Exception:
+                pass
+            ok = False
+        if ok:
+            try:
+                opened = bool(self.client.open())
+            except PanicHalt:
+                raise
+            except Exception as exc:
+                try:
+                    self._log_msg(f"CLIENT: rebind after reopen failed: {exc!r}")
+                    self._audit_event("client_rebind_failed", error=repr(exc))
+                except Exception:
+                    pass
+                opened = False
+            if opened:
+                try:
+                    self._log_msg("CLIENT: RuneLite window reopened and rebound")
+                    self._audit_event("client_rebound")
+                except Exception:
+                    pass
+                self._client_recovery_next_at = 0.0
+                self._tech_fail_streak = 0
+                self._ge_unavailable = False
+                self._post_client_recovery_until = time.time() + 900.0
+                return True
+            try:
+                self._log_msg("CLIENT: RuneLite window reopened but rebind failed")
+                self._audit_event("client_rebind_failed")
+            except Exception:
+                pass
+            ok = False
+        try:
+            retry_s = float(getattr(
+                self.cfg, "client_recovery_retry_s", 60.0) or 60.0)
+        except Exception:
+            retry_s = 60.0
+        self._client_recovery_next_at = now_f + max(1.0, retry_s)
+        try:
+            self._audit_event("client_recovery_failed")
+        except Exception:
+            pass
+        return False
+
+    def _post_client_recovery_pending(self) -> bool:
+        until = float(getattr(self, "_post_client_recovery_until", 0.0) or 0.0)
+        if until <= 0:
+            return False
+        if time.time() >= until:
+            self._post_client_recovery_until = 0.0
+            return False
+        try:
+            st = self._read_bridge()
+            if isinstance(st, dict) and st.get("loggedIn") is True:
+                if not self._trust_errors(st):
+                    self._post_client_recovery_until = 0.0
+                    return False
+        except Exception:
+            pass
+        return True
+
+    def _client_recovery_login_needed(self, state, errs) -> bool:
+        """True while a just-reopened client still needs its login/GE
+        navigation.  Old Bridge state from the closed RuneLite process can
+        look stale/logged-in and would otherwise fail closed forever."""
+        if self._dry_run:
+            return False
+        if getattr(self, "_halt_live_input", False):
+            return False
+        until = float(getattr(self, "_post_client_recovery_until", 0.0)
+                      or 0.0)
+        if until <= 0.0 or time.time() >= until:
+            self._post_client_recovery_until = 0.0
+            return False
+        if not self._client_window_present():
+            return False
+        return bool(state is None or errs)
+
+    def _wait_for_recovery_bridge(self, timeout_s: float = 30.0):
+        """Poll for fresh trusted logged-in Bridge state after recovery."""
+        deadline = time.time() + max(0.0, float(timeout_s))
+        polls = max(4, int(float(timeout_s) / 0.5) + 2)
+        for _ in range(polls):
+            self._assert_not_panicked()
+            st = self._read_bridge()
+            if isinstance(st, dict):
+                errs = self._trust_errors(st)
+                if not errs and st.get("loggedIn") is True:
+                    self._post_client_recovery_until = 0.0
+                    return st, []
+            if time.time() >= deadline:
+                break
+            self._interruptible_sleep(0.5)
+        return None, ["fresh trusted Bridge state not observed after login/GE navigation"]
+
+    def _client_recovery_login_step(self, state, errs):
+        """One recovery login/GE attempt.  Returns None when not applicable,
+        else ``(fresh_state_or_None, action_lines)``."""
+        if not self._client_recovery_login_needed(state, errs):
+            return None
+        actions = []
+        try:
+            self._log_msg(
+                "CLIENT: Bridge state stale/untrusted after reopen - "
+                "running login/GE navigation")
+            self._audit_event("client_recovery_ensure_open_start")
+        except Exception:
+            pass
+        ok = False
+        reason = ""
+        try:
+            ok = bool(self._ensure_open())
+            if not ok:
+                reason = str(getattr(
+                    self.client, "last_ensure_failure_reason", "") or "")
+        except PanicHalt:
+            raise
+        except Exception as exc:
+            reason = repr(exc)
+        if not ok:
+            msg = ("CLIENT: login/GE navigation after reopen failed"
+                   + (f" ({reason})" if reason else "")
+                   + " - will retry")
+            actions.append(msg)
+            try:
+                self._log_msg(msg)
+                self._audit_event("client_recovery_ensure_open_failed",
+                                  reason=reason)
+            except Exception:
+                pass
+            return None, actions
+        try:
+            self._audit_event("client_recovery_ensure_open_ok")
+            self._log_msg(
+                "CLIENT: login/GE navigation succeeded after reopen - "
+                "waiting for fresh trusted Bridge state")
+        except Exception:
+            pass
+        fresh, ferrs = self._wait_for_recovery_bridge(30.0)
+        if fresh is None:
+            msg = "CLIENT: waiting for fresh Bridge state after login/GE navigation"
+            actions.append(msg)
+            try:
+                self._log_msg(msg)
+                self._audit_event("client_recovery_bridge_wait_timeout",
+                                  errors=ferrs)
+            except Exception:
+                pass
+            return None, actions
+        actions.append("CLIENT: reopened client fresh Bridge verified - resuming")
+        return fresh, actions
 
     def _exposure_frac(self, cfg=None) -> float:
         """Mode-specific total exposure cap fraction of equity."""
@@ -1745,14 +2514,51 @@ class Supervisor:
         resting orders stay visible."""
         if not self._pause_active():
             return
-        msg = ("PAUSED by operator - resting orders untouched; press P "
-               "or click [P RESUME] in the live console (or run python -m "
-               "flipper.main resume)")
-        self._log_msg(msg)
-        self._audit_event("paused_by_operator")
+        self._schedule_auto_resumed = False
+        scheduled_pause = False
+        try:
+            scheduled_pause = bool(self._schedule_sleep_marker_exists())
+        except Exception:
+            scheduled_pause = False
+        if scheduled_pause:
+            self._log_msg(
+                "PAUSED (scheduled SLEEP) - resting orders untouched; "
+                "auto-wake at SLEEP window end (or press P / [P RESUME])")
+            self._audit_event("scheduled_sleep_paused")
+        else:
+            msg = ("PAUSED by operator - resting orders untouched; press P "
+                   "or click [P RESUME] in the live console (or run python -m "
+                   "flipper.main resume)")
+            self._log_msg(msg)
+            self._audit_event("paused_by_operator")
         self._pause_dash_refresh("paused")
         steps = 0
+        recovery_steps = 0
         while self._pause_active():
+            # Scheduled boundary check: auto-wakes at SLEEP window end.
+            try:
+                self._schedule_tick()
+            except PanicHalt:
+                raise
+            except Exception:
+                pass
+            if not self._pause_active():
+                break
+            # Reopen RuneLite if the client disappeared during sleep pause
+            # (only when unattended client recovery is enabled; manual
+            # pause without that flag remains zero-input).  Poll about
+            # every 10s while paused instead of every 0.25s slice.
+            if recovery_steps <= 0:
+                recovery_steps = 40
+                try:
+                    self._client_recovery_tick()
+                except PanicHalt:
+                    raise
+                except Exception:
+                    pass
+                if not self._pause_active():
+                    break
+            recovery_steps -= 1
             self._sleep_relogin_tick()
             self._interruptible_sleep(0.25)
             steps += 1
@@ -1760,6 +2566,12 @@ class Supervisor:
                 steps = 0
                 if self._pause_active():
                     self._pause_dash_refresh("paused")
+        auto_resumed = bool(getattr(self, "_schedule_auto_resumed", False))
+        self._schedule_auto_resumed = False
+        if auto_resumed:
+            # Scheduler already logged/audited the scheduled auto-wake.
+            self._pause_dash_refresh("resumed")
+            return
         msg = "RESUMED by operator - resuming cycles"
         self._log_msg(msg)
         self._audit_event("resumed_by_operator")
@@ -1776,6 +2588,10 @@ class Supervisor:
                 self._end_sleep_session(
                     "SLEEP: sleep session ended - prior mode restored; "
                     "resting offers remain untouched")
+        except Exception:
+            pass
+        try:
+            self._schedule_record_manual_sleep_override()
         except Exception:
             pass
         self._pause_dash_refresh("resumed")
@@ -1825,6 +2641,7 @@ class Supervisor:
         prev = getattr(self, "_sleep_return_mode", None)
         self._sleep_return_mode = None
         self._sleep_prep_active = False
+        self._sleep_prep_request_seen = False
         self._sleep_armed = False
         current = getattr(self, "mode", "awake") or "awake"
         if prev:
@@ -1882,6 +2699,7 @@ class Supervisor:
         if state != "request":
             return False
         self._sleep_prep_active = True
+        self._sleep_prep_request_seen = True
         current = getattr(self, "mode", "awake") or "awake"
         if current != "sleep":
             self._sleep_return_mode = current
@@ -1905,22 +2723,83 @@ class Supervisor:
             pass
         return True
 
+    def _sleep_prep_boundary_check(self) -> tuple[bool, str]:
+        """Certify the safe boundary before marking sleep prep ready:
+        pinned Bridge trusted, logged in, inventory/GE loaded, and the
+        full usable-slot board present.  Never counts diagnostic strings
+        as readiness evidence."""
+        try:
+            state, errs = self._trusted_state()
+        except Exception as e:
+            return False, f"bridge trust check failed: {e!r}"
+        if state is None or errs:
+            detail = "; ".join(str(e) for e in (errs or ["no trusted state"]))
+            return False, f"Bridge untrusted ({detail})"
+        if state.get("loggedIn") is not True:
+            return False, "not logged in"
+        ge = state.get("grandExchange")
+        inv = state.get("inventory")
+        if not isinstance(ge, dict) or ge.get("loaded") is not True:
+            return False, "grandExchange not loaded"
+        if not isinstance(inv, dict) or inv.get("loaded") is not True:
+            return False, "inventory not loaded"
+        try:
+            offers = self._offers(state)
+            present = {_int_or_none(o.get("slot")) for o in offers if isinstance(o, dict)}
+            missing = [s for s in USABLE_SLOTS if s not in present]
+            if missing:
+                return False, f"board incomplete (missing slots {missing})"
+        except Exception as e:
+            return False, f"board read failed: {e!r}"
+        return True, "verified"
+
     def _finish_sleep_prep(self, actions=None, error=None) -> None:
         """Finish a sleep prep cycle: write the ready marker + pause
-        marker, or restore the prior mode if cancelled/failed."""
+        marker only after the boundary is certified trusted/complete, or
+        pause safely with an explicit incomplete status on any error."""
         if not getattr(self, "_sleep_prep_active", False):
             return
         self._sleep_prep_active = False
+        self._sleep_prep_request_seen = False
         try:
             if error is not None:
+                try:
+                    pause = self._pause_file_path()
+                    pause.parent.mkdir(parents=True, exist_ok=True)
+                    pause.touch(exist_ok=True)
+                except Exception:
+                    pass
                 self._end_sleep_session(
-                    "SLEEP: prep failed - returning to prior mode")
+                    "SLEEP: prep failed - paused safely, NOT verified ready")
                 self._audit_event("sleep_prep_failed", error=repr(error))
+                try:
+                    self._pause_dash_refresh("paused (prep failed)")
+                except Exception:
+                    pass
                 return
             if self._sleep_marker_state() is None:
                 self._end_sleep_session(
                     "SLEEP: request cancelled - returning to prior mode")
                 self._audit_event("sleep_prep_cancelled")
+                return
+            _ready_ok, _ready_why = self._sleep_prep_boundary_check()
+            if not _ready_ok:
+                try:
+                    pause = self._pause_file_path()
+                    pause.parent.mkdir(parents=True, exist_ok=True)
+                    pause.touch(exist_ok=True)
+                except Exception:
+                    pass
+                self._end_sleep_session(
+                    "SLEEP: prep incomplete - paused safely, NOT verified ready "
+                    f"({_ready_why})")
+                self._audit_event("sleep_prep_incomplete",
+                                  reason=str(_ready_why),
+                                  actions=len(actions or []))
+                try:
+                    self._pause_dash_refresh("paused (prep incomplete)")
+                except Exception:
+                    pass
                 return
             marker = self._sleep_marker_path()
             marker.parent.mkdir(parents=True, exist_ok=True)
@@ -1958,50 +2837,41 @@ class Supervisor:
     def _sleep_prep_rotate_slots(self, state, offers, coins):
         """Explicit sleep-prep slot rotation (only during sleep prep).
 
-        When all three usable slots are occupied (so _place_buys has no
-        trusted-empty slot) and a sleep candidate exists, rotate at most
-        ``cfg.sleep_prep_max_rotations`` (default 1) eligible resting
-        SELL offer(s) via the existing verified cancel+collect primitive
-        to free a slot for the better sleep candidate.  Eligibility is
-        deliberately strict:
-          * active_sell in slots 0-2, verified lot cost basis,
-            not owner slow-sell pinned, no recent-fill / progress
-            deferral, and a still-active offer identity on fresh re-read;
-          * latest fresh re-read + recent-fill check immediately before
-            the verified abort (same guards as stall cancel);
-          * only when best sleep candidate's projected profit strictly
-            exceeds the resting offer's remaining expected margin
-            ``(net(listed) - cost_unit) * remaining_qty``;
-          * cancelled unsold units become a tracked held lot through
-            _cancel_and_collect_offer (never a fire sale).
-        Dry-run only reports the would-be rotation; it never touches
-        the board.  Returns (actions, state, offers, coins, stop_cycle).
+        Optimizes all occupied F2P slots for the overnight horizon: when
+        one or more qualifying sleep candidates exist, rotate up to
+        ``cfg.sleep_prep_max_rotations`` (default 3 = all slots) eligible
+        resting offers via the existing verified cancel+collect primitive,
+        only when the matching best sleep candidate's projected profit
+        strictly beats the resting offer's remaining expected margin.
+
+        Eligible offers:
+          * active SELL in slots 0-2 with verified lot cost basis, not
+            owner slow-sell pinned / legacy / held-floor, no recent-fill /
+            progress deferral, and still-active identity on fresh re-read.
+          * active BUY in slots 0-2 with a persisted slot plan carrying a
+            planned sell price, not owner slow-sell pinned, no recent fill /
+            progress deferral, and still-active identity on fresh re-read.
+            Cancelling returns unfilled coins and any partial fills become
+            tracked held lots (never sold at a loss).
+        Number of rotations is capped by the number of usable sleep
+        candidates so slots are never freed for candidates that cannot be
+        placed.  Cancelled offers' item ids become rankable again on the
+        following _place_buys re-rank (and if the same item ranks bigger,
+        its fresh sleep-sized order wins).  Never runs on breakers,
+        read-only cycles, or outside sleep prep.  Dry-run reports the
+        would-be first rotation only.  Returns
+        ``(actions, state, offers, coins, stop_cycle)``.
         """
         actions: list[str] = []
         if getattr(self, "mode", "awake") != "sleep" \
                 or not getattr(self, "_sleep_prep_active", False):
             return actions, state, offers, coins, False
+        if self._operator_stop_requested():
+            actions.append("operator control pending - sleep slot rotation stopped")
+            return actions, state, offers, coins, True
         cfg = getattr(self, "cfg", None)
         max_rot = int(getattr(cfg, "sleep_prep_max_rotations", 1) or 0)
         if max_rot <= 0:
-            return actions, state, offers, coins, False
-
-        def _empty_slots(offers_):
-            out = []
-            for o in offers_ or []:
-                if not isinstance(o, dict):
-                    continue
-                slot = o.get("slot")
-                if slot not in USABLE_SLOTS:
-                    continue
-                if isinstance(state, dict):
-                    if self._slot_trusted_empty(state, slot, o):
-                        out.append(slot)
-                elif self._is_empty(o) and o.get("seenThisSession") is not False:
-                    out.append(slot)
-            return out
-
-        if _empty_slots(offers):
             return actions, state, offers, coins, False
         try:
             candidates = self._ranked(state=state, coins=coins, offers=offers)
@@ -2015,7 +2885,7 @@ class Supervisor:
             _owner_slow_ids = set(self._owner_slow_sell_item_ids())
         except Exception:
             _owner_slow_ids = set()
-        best = None
+        usable = []
         for _cand in candidates:
             _ciid = _int_or_none(getattr(_cand, "item_id", None))
             if _ciid is None or _ciid in _owner_slow_ids:
@@ -2025,97 +2895,150 @@ class Supervisor:
                     continue
             except Exception:
                 pass
-            best = _cand
-            break
-        if best is None:
-            return actions, state, offers, coins, False
-        best_profit = getattr(best, "projected_profit_gp", None)
-        if best_profit is None:
+            _profit = getattr(_cand, "projected_profit_gp", None)
+            if _profit is None:
+                try:
+                    _profit = int(getattr(_cand, "achievable_qty", 0) or 0) * \
+                        int(getattr(_cand, "margin", 0) or 0)
+                except Exception:
+                    _profit = 0
             try:
-                best_profit = int(getattr(best, "achievable_qty", 0) or 0) * \
-                    int(getattr(best, "margin", 0) or 0)
-            except Exception:
-                best_profit = 0
-        try:
-            best_profit = float(best_profit or 0)
-        except (TypeError, ValueError):
-            best_profit = 0.0
-        best_name = str(getattr(best, "name", "candidate"))
-        best_id = getattr(best, "item_id", None)
-        if best_profit <= 0:
+                _profit = float(_profit or 0)
+            except (TypeError, ValueError):
+                _profit = 0.0
+            if _profit <= 0:
+                continue
+            usable.append((_cand, _profit, _ciid,
+                           str(getattr(_cand, "name", "candidate"))))
+        if not usable:
             return actions, state, offers, coins, False
-
+        max_rot = min(max_rot, len(usable))
         rotated = 0
+        dry = self._dry_run
         while rotated < max_rot:
-            if _empty_slots(offers):
-                break
+            if self._operator_stop_requested():
+                actions.append("operator control pending - sleep slot rotation stopped")
+                return actions, state, offers, coins, True
             eligible = []
+            now = time.time()
+            _skip_recent = 0
+            _skip_other = 0
             for o in offers or []:
                 if not isinstance(o, dict):
                     continue
                 slot = o.get("slot")
                 kind = self._offer_kind(o)
-                if slot not in USABLE_SLOTS or kind != "active_sell":
+                if slot not in USABLE_SLOTS \
+                        or kind not in ("active_buy", "active_sell"):
                     continue
                 iid = _int_or_none(o.get("itemId"))
                 listed = _int_or_none(o.get("listedPrice"))
                 if iid is None or listed is None or listed <= 0:
+                    _skip_other += 1
                     continue
                 if self._is_owner_slow_sell(iid):
-                    continue
-                if self._is_legacy_sell_offer(o):
-                    continue
-                if self._is_held_floor_sell_offer(o):
+                    _skip_other += 1
                     continue
                 try:
-                    if self._recent_fill_deferral(o, None, now=time.time()):
+                    if self._recent_fill_deferral(o, None, now=now):
+                        _skip_recent += 1
                         continue
                 except Exception:
                     pass
-                try:
-                    cost = self._sell_offer_cost_unit(o)
-                except Exception:
-                    cost = None
-                if cost is None:
-                    continue
-                total = _int_or_none(o.get("totalQuantity")) or 0
-                done = _int_or_none(o.get("completedQuantity")) or 0
-                rem = _int_or_none(o.get("remainingQuantity"))
-                unsold = max(0, total - done)
-                if rem is None or rem <= 0:
-                    rem = unsold
-                if unsold > 0:
-                    rem = min(rem, unsold)
-                if rem <= 0:
-                    continue
-                net_u = int(_econ_net(iid, listed))
-                keep_profit = max(0.0, (net_u - float(cost)) * float(rem))
+                if kind == "active_sell":
+                    if self._is_legacy_sell_offer(o):
+                        _skip_other += 1
+                        continue
+                    if self._is_held_floor_sell_offer(o):
+                        _skip_other += 1
+                        continue
+                    try:
+                        cost = self._sell_offer_cost_unit(o)
+                    except Exception:
+                        cost = None
+                    if cost is None:
+                        _skip_other += 1
+                        continue
+                    total = _int_or_none(o.get("totalQuantity")) or 0
+                    done = _int_or_none(o.get("completedQuantity")) or 0
+                    rem = _int_or_none(o.get("remainingQuantity"))
+                    unsold = max(0, total - done)
+                    if rem is None or rem <= 0:
+                        rem = unsold
+                    if unsold > 0:
+                        rem = min(rem, unsold)
+                    if rem <= 0:
+                        _skip_other += 1
+                        continue
+                    net_u = int(_econ_net(iid, listed))
+                    keep_profit = max(0.0, (net_u - float(cost)) * float(rem))
+                    keep_value = float(rem) * float(listed)
+                else:
+                    try:
+                        _plan = self.ledger.get_slot_plan(
+                            self.account, slot, o.get("placedAt"))
+                    except Exception:
+                        _plan = None
+                    if not isinstance(_plan, dict):
+                        _skip_other += 1
+                        continue
+                    plan_sell = _int_or_none(_plan.get("planned_sell_price"))
+                    if plan_sell is None or plan_sell <= 0:
+                        _skip_other += 1
+                        continue
+                    total = _int_or_none(o.get("totalQuantity")) or 0
+                    done = _int_or_none(o.get("completedQuantity")) or 0
+                    rem = _int_or_none(o.get("remainingQuantity"))
+                    if rem is None or rem <= 0:
+                        rem = max(0, total - done)
+                    if rem <= 0:
+                        _skip_other += 1
+                        continue
+                    net_u = int(_econ_net(iid, plan_sell))
+                    keep_profit = max(0.0, float(net_u - listed) * float(rem))
+                    keep_value = float(rem) * float(listed)
                 eligible.append({
                     "slot": slot, "offer": o, "item_id": iid,
-                    "name": o.get("itemName"), "listed": listed,
-                    "rem": rem, "cost": float(cost),
+                    "kind": kind, "name": o.get("itemName"),
+                    "listed": listed, "rem": rem, "cost": keep_profit,
                     "keep_profit": keep_profit,
-                    "keep_value": float(rem) * float(listed),
+                    "keep_value": keep_value,
                 })
             if not eligible:
-                actions.append(
-                    "SLEEP: slots full - no eligible resting sell to "
-                    "rotate (recent fill / no basis / pinned offers kept)")
+                if rotated == 0:
+                    actions.append(
+                        "SLEEP: slots full - no eligible resting sell/buy to "
+                        "rotate (recent fill / no basis / pinned offers kept)")
+                else:
+                    _why = []
+                    if _skip_recent:
+                        _why.append(f"{_skip_recent} recent fill/progress")
+                    if _skip_other:
+                        _why.append(f"{_skip_other} pinned/no-plan/no-basis")
+                    actions.append(
+                        f"SLEEP: rotated {rotated} slot(s); remaining resting "
+                        f"offer(s) kept ({', '.join(_why) or 'none eligible'})")
                 break
             eligible.sort(key=lambda e: (
                 e["keep_profit"], e["keep_value"], e["slot"]))
             pick = eligible[0]
+            if rotated >= len(usable):
+                break
+            _cand, best_profit, best_id, best_name = usable[rotated]
+            _kind_word = "sell" if pick["kind"] == "active_sell" else "buy"
             if best_profit <= pick["keep_profit"]:
                 actions.append(
-                    f"SLEEP: slots full - keeping resting sell {pick['name']} "
-                    f"(remaining margin {pick['keep_profit']:,.0f}gp >= best "
-                    f"sleep candidate {best_name} {best_profit:,.0f}gp)")
+                    f"SLEEP: slots full - keeping resting {_kind_word} "
+                    f"{pick['name']} (remaining margin "
+                    f"{pick['keep_profit']:,.0f}gp >= best sleep candidate "
+                    f"{best_name} {best_profit:,.0f}gp)")
                 break
-            if self._dry_run:
+            if dry:
                 actions.append(
-                    f"SLEEP: would rotate slot {pick['slot']} {pick['name']} "
-                    f"(remaining margin {pick['keep_profit']:,.0f}gp) -> free "
-                    f"slot for {best_name} ({best_profit:,.0f}gp) [dry-run]")
+                    f"SLEEP: would rotate slot {pick['slot']} {_kind_word} "
+                    f"{pick['name']} (remaining margin "
+                    f"{pick['keep_profit']:,.0f}gp) -> free slot for "
+                    f"{best_name} ({best_profit:,.0f}gp) [dry-run]")
                 break
             if getattr(self, "_halt_live_input", False):
                 actions.append("SLEEP: slot rotation skipped - live input halted")
@@ -2142,7 +3065,7 @@ class Supervisor:
                     fresh_offer = fo
                     break
             if not isinstance(fresh_offer, dict) \
-                    or self._offer_kind(fresh_offer) != "active_sell" \
+                    or self._offer_kind(fresh_offer) != pick["kind"] \
                     or _int_or_none(fresh_offer.get("itemId")) != pick["item_id"] \
                     or _int_or_none(fresh_offer.get("listedPrice")) != pick["listed"] \
                     or fresh_offer.get("placedAt") != pick["offer"].get("placedAt"):
@@ -2177,7 +3100,8 @@ class Supervisor:
                 self._audit_event(
                     "sleep_slot_rotated",
                     slot=pick["slot"], item_id=pick["item_id"],
-                    item_name=pick["name"], remaining_qty=pick["rem"],
+                    item_name=pick["name"], kind=_kind_word,
+                    remaining_qty=pick["rem"],
                     keep_profit_gp=round(pick["keep_profit"]),
                     candidate_item_id=best_id, candidate_name=best_name,
                     candidate_profit_gp=round(best_profit))
@@ -2200,7 +3124,7 @@ class Supervisor:
             _c = self._coins_from_state(state)
             if _c is not None:
                 coins = _c
-            break
+            # fall through to rotate next eligible offer up to max_rot
         return actions, state, offers, coins, False
 
     # -- event-driven pacing -------------------------------------------------
@@ -2280,7 +3204,30 @@ class Supervisor:
         elif "skipped pre-confirm" in low or "pre-confirm" in low:
             clause = ("pre-Confirm gates did not verify the exact item, "
                       "qty and price before any Confirm click")
-        elif "collected" in low:
+        elif "pending sell return" in low or "pending sell-return" in low \
+                or "new buys halted" in low and "pending sell-return" in low:
+            if "unresolved" in low or "halted" in low:
+                clause = ("unresolved returned-sell units block fresh buys "
+                          "until inventory/ledger reconciliation completes")
+            elif "still active" in low or "intent cleared" in low:
+                clause = ("fresh Bridge showed the original offer still "
+                          "active; no returned units are pending")
+            elif "restored" in low or "finalized" in low:
+                clause = ("returned units were reconciled into tracked "
+                          "held lots from fresh Bridge/inventory evidence")
+            else:
+                clause = ("pending sell-return reconciliation was updated "
+                          "from trusted Bridge state; no input sent")
+        elif "not bridge-verified" in low or "not verified" in low:
+            clause = ("Bridge verification did not confirm the expected "
+                      "state, so no further action was taken")
+        elif "early off-market sell" in low and "no safe step" in low:
+            clause = ("fresh step-down would not clear the held margin "
+                      "floor; offer left resting, no input sent")
+        elif "early off-market sell" in low or "off-market 0-fill bid" in low:
+            clause = ("off-market review left the resting offer untouched "
+                      "or deferred its early refresh")
+        elif re.match(r"^slot \d+: collected\b", low, re.IGNORECASE):
             clause = "completed offer collected and Bridge verified slot empty"
         elif "no candidate clears" in low:
             _pool = re.search(r"pool=(\d+)", msg)
@@ -2301,9 +3248,6 @@ class Supervisor:
             clause = "placement pacing/throttle gates are still cooling down"
         elif "cooldown" in low:
             clause = "slot or item is still on cooldown"
-        elif "not bridge-verified" in low or "not verified" in low:
-            clause = ("Bridge verification did not confirm the expected "
-                      "state, so no further action was taken")
         elif "re-quoted" in low or "requoted" in low or "re-quote" in low:
             clause = ("stall re-quote rules triggered a cancel and "
                       "re-place at the corrected price")
@@ -2321,13 +3265,17 @@ class Supervisor:
             clause = "a safety gate refused the action before any Confirm click"
         elif "would buy" in low or "would relist" in low or "would sell" in low:
             clause = "dry-run preview only; no live input sent"
-        elif "bought" in low or "placed" in low or "buy confirmed" in low \
-                or "sell confirmed" in low or "confirmed" in low:
-            clause = ("candidate passed margin/tax/floor and "
-                      "fresh-inventory-cash gates")
         elif "buy" in low or "sell" in low:
-            clause = ("candidate passed margin/tax/floor and "
-                      "fresh-inventory-cash gates")
+            # Only actual placement / trade action lines get this clause;
+            # status/notes containing the word "sell"/"buy" (e.g. pending
+            # return or stall diagnostics) are handled by explicit clauses
+            # above or fall through to the neutral gate-state clause.
+            if re.search(r"\b(bought|sold|placed|confirmed|cleanup sell|"
+                         r"patient bid|probed)\b", low):
+                clause = ("candidate passed margin/tax/floor and "
+                          "fresh-inventory-cash gates")
+            else:
+                clause = "recorded gate state for this cycle"
         elif "no candidate" in low:
             clause = "no ranked candidate passed margin/tax/cash/floor gates"
         elif "breaker active" in low:
@@ -2390,7 +3338,10 @@ class Supervisor:
             if override:
                 import json as _json
                 data = _json.loads(Path(override).read_text(encoding="utf-8"))
-                return data if isinstance(data, dict) else None
+                if isinstance(data, dict):
+                    self._note_health_observation(data)
+                    return data
+                return None
             fn = getattr(ps, "read_ge_bridge_state", None)
             if not callable(fn):
                 return None
@@ -2398,7 +3349,10 @@ class Supervisor:
                 "expected_account_hash": getattr(self, "_exp_hash", None),
                 "expected_rsn": getattr(self, "_exp_rsn", None)})
             state = fn(**kw)
-            return state if isinstance(state, dict) else None
+            if isinstance(state, dict):
+                self._note_health_observation(state)
+                return state
+            return None
         except Exception:
             return None
 
@@ -2409,10 +3363,29 @@ class Supervisor:
         and sub-second sleeps delegate verbatim to
         _interruptible_sleep. PanicHalt propagates every slice."""
         seconds = float(seconds or 0.0)
+        try:
+            sched_s = self._schedule_seconds_until_next_transition()
+            if sched_s is not None:
+                seconds = min(seconds, max(0.0, float(sched_s)))
+        except Exception:
+            pass
         if seconds <= 0:
             return
         if self._pause_active():
             return  # operator pause: wake promptly; cycle boundary waits
+
+        def _operator_wake_pending() -> bool:
+            try:
+                if self._mode_request_pending():
+                    return True
+                if self._sleep_marker_state() is not None:
+                    return True
+            except Exception:
+                pass
+            return False
+
+        if _operator_wake_pending():
+            return  # console mode/sleep request: wake for next boundary now
         if not hasattr(self, "_poll_explicit") or getattr(self, "_poll_explicit", False):
             self._interruptible_sleep(seconds)
             return
@@ -2446,6 +3419,8 @@ class Supervisor:
             elapsed += step
             if self._pause_active():
                 return  # operator pause appeared mid-sleep: wake now
+            if _operator_wake_pending():
+                return  # mode/sleep request appeared mid-sleep: wake now
             if elapsed + 1e-9 >= next_check:
                 while next_check <= elapsed + 1e-9:
                     next_check += 0.3
@@ -2544,6 +3519,7 @@ class Supervisor:
             h = state.get("accountHash")
             if h is not None:
                 self.account = str(h)
+            self._note_health_observation(state)
         return state if isinstance(state, dict) else None
 
     def _sync_health_baseline_to_client(self):
@@ -2637,26 +3613,142 @@ class Supervisor:
             self._health_baseline = old
         return not other
 
+    @staticmethod
+    def _health_snapshot_sig(state):
+        health = state.get("health") if isinstance(state, dict) else None
+        if not isinstance(health, dict):
+            return None
+        return (health.get("since"),
+                tuple(health.get(k) for k in getattr(
+                    ps, "_HEALTH_CUMULATIVE",
+                    ("writeFailures", "readFailures", "anomalies",
+                     "overflowed"))),
+                health.get("pending"))
+
+    def _health_observation_eligible(self, state) -> bool:
+        """True iff this raw read is a fresh, pinned-account observation
+        that may count toward the continuous stable-health window."""
+        try:
+            if not isinstance(state, dict) or not isinstance(state.get("health"), dict):
+                return False
+            h = state["health"]
+            if h.get("overflowed") is True:
+                return False
+            pending = h.get("pending")
+            if isinstance(pending, (int, float)) and not isinstance(pending, bool) \
+                    and pending > 0:
+                return False
+            if pending not in (0, None, False):
+                return False
+            exp_hash = getattr(self, "_exp_hash", None)
+            if exp_hash is not None and str(state.get("accountHash")) != str(exp_hash):
+                return False
+            exp_rsn = getattr(self, "_exp_rsn", None)
+            if exp_rsn is not None and state.get("rsn") is not None \
+                    and str(state.get("rsn")) != str(exp_rsn):
+                return False
+            logged_in = state.get("loggedIn")
+            game_state = state.get("gameState")
+            if logged_in is True:
+                if game_state not in (None, "LOGGED_IN"):
+                    return False
+            elif logged_in is False or game_state not in (None, "LOGGED_IN"):
+                # Logged out: Bridge stops writing the timestamp on the
+                # login screen, so only require explicit logged-out state.
+                pass
+            else:
+                return False
+            ts = state.get("timestamp")
+            try:
+                ts_f = float(ts)
+            except (TypeError, ValueError):
+                return False
+            if ts_f <= 0:
+                return False
+            if ts_f > 1e11:
+                ts_f /= 1000.0
+            now_wall = time.time()
+            if ts_f > now_wall + 120.0:
+                return False
+            if logged_in is True and (now_wall - ts_f) > 120.0:
+                return False
+            return True
+        except Exception:
+            return False
+
+    def _reset_health_observation(self) -> None:
+        self._health_obs_sig = None
+        self._health_obs_since = None
+        self._health_obs_last_ts = None
+
+    def _note_health_observation(self, state) -> None:
+        """Record continuous, eligible observations of the raw health snapshot.
+
+        Called on every Bridge read (cycle reads, wake polls and AFK-wait
+        watchdog polls).  Never alters trust: only lets the stable-health
+        rebaseline count a genuinely continuous unchanged window.  Any
+        ineligible read, snapshot change, or observation gap resets the
+        window so missing/stale/blocked intervals cannot be papered over
+        by a later read."""
+        try:
+            if not self._health_observation_eligible(state):
+                self._reset_health_observation()
+                return
+            sig = self._health_snapshot_sig(state)
+            if sig is None:
+                self._reset_health_observation()
+                return
+            now = float(self._now())
+            max_gap = float(getattr(getattr(self, "cfg", None),
+                                    "health_obs_max_gap_s", 20.0) or 20.0)
+            prev_sig = getattr(self, "_health_obs_sig", None)
+            prev_since = getattr(self, "_health_obs_since", None)
+            prev_last = getattr(self, "_health_obs_last_ts", None)
+            if (sig != prev_sig or prev_since is None or prev_last is None
+                    or now < float(prev_last)
+                    or (now - float(prev_last)) > max_gap):
+                self._health_obs_sig = sig
+                self._health_obs_since = now
+            self._health_obs_last_ts = now
+        except Exception:
+            self._reset_health_observation()
+
     def _maybe_rebaseline_stable_health(self, state) -> bool:
         """Recover from a persistent one-off cumulative health spike only
-        after the exact health snapshot has stayed unchanged for
-        health_rebaseline_stable_s seconds with no other trust error."""
+        after the exact health snapshot has been observed continuously
+        unchanged for health_rebaseline_stable_s seconds on the pinned
+        account with no other trust error."""
+        # Capture the clock AFTER noting the observation: _note_health_observation
+        # stamps _health_obs_last_ts with a fresh self._now() call. Reading the
+        # clock before it made now < obs_last on every real (advancing) clock,
+        # which reset the spike timer each cycle and prevented rebaselining.
+        self._note_health_observation(state)
         now = float(self._now())
         if not self._health_errors_only(state):
             self._health_spike_sig = None
             self._health_spike_since = None
+            self._reset_health_observation()
             return False
         health = state.get("health") or {}
-        sig = (health.get("since"),
-               tuple(health.get(k) for k in getattr(
-                   ps, "_HEALTH_CUMULATIVE",
-                   ("writeFailures", "readFailures", "anomalies",
-                    "overflowed"))),
-               health.get("pending"))
+        sig = self._health_snapshot_sig(state)
+        max_gap = float(getattr(getattr(self, "cfg", None),
+                                "health_obs_max_gap_s", 20.0) or 20.0)
+        obs_sig = getattr(self, "_health_obs_sig", None)
+        obs_since = getattr(self, "_health_obs_since", None)
+        obs_last = getattr(self, "_health_obs_last_ts", None)
+        if (sig is None or obs_sig != sig or obs_since is None
+                or obs_last is None or now < float(obs_last)
+                or (now - float(obs_last)) > max_gap):
+            self._health_spike_sig = None
+            self._health_spike_since = None
+            return False
         if sig != self._health_spike_sig or self._health_spike_since is None:
             self._health_spike_sig = sig
-            self._health_spike_since = now
-            return False
+            self._health_spike_since = float(obs_since)
+        elif float(obs_since) > float(self._health_spike_since):
+            # Continuity restarted (gap/ineligible read/changed snapshot):
+            # never count time before that reset.
+            self._health_spike_since = float(obs_since)
         stable_s = float(getattr(getattr(self, "cfg", None),
                                  "health_rebaseline_stable_s", 60.0) or 60.0)
         if now - float(self._health_spike_since) < stable_s:
@@ -2664,6 +3756,7 @@ class Supervisor:
         self._health_baseline = dict(health)
         self._health_spike_sig = None
         self._health_spike_since = None
+        self._reset_health_observation()
         self._sync_health_baseline_to_client()
         try:
             self._audit_event("health_baseline_rebaselined",
@@ -3658,23 +4751,92 @@ class Supervisor:
             return None
         return max(costs)
 
+    def _fifo_basis_coverage(self, item_id, qty):
+        """(status, worst_unit_cost) for open FIFO lots covering ``qty``.
+
+        status: ``ok`` (fully covered), ``none`` (no open lots for the
+        item), ``insufficient`` (tracked lots do not cover the whole
+        stack) or ``error`` (SQL/invalid-cost failure)."""
+        try:
+            qty_i = int(qty)
+            iid = int(item_id)
+        except (TypeError, ValueError):
+            return "error", None
+        if qty_i <= 0 or iid <= 0:
+            return "error", None
+        try:
+            rows = self.ledger.conn.execute(
+                "SELECT qty_remaining, unit_cost FROM lots "
+                "WHERE item_id=? AND qty_remaining>0 "
+                "AND COALESCE(account,'default')=? "
+                "ORDER BY opened_ts ASC, id ASC",
+                (iid, self.account)).fetchall()
+        except Exception:
+            return "error", None
+        if not rows:
+            return "none", None
+        remaining, costs = qty_i, []
+        for rem, cost in rows:
+            try:
+                rem_i, cost_f = int(rem or 0), float(cost)
+            except (TypeError, ValueError):
+                return "error", None
+            if rem_i <= 0 or cost_f <= 0:
+                return "error", None
+            take = min(remaining, rem_i)
+            if take > 0:
+                costs.append(cost_f)
+                remaining -= take
+            if remaining <= 0:
+                break
+        if remaining > 0:
+            return "insufficient", None
+        return "ok", max(costs)
+
     def _sell_price_clears_fifo_basis(self, item_id, price, qty,
                                       include_held_buffer: bool = True) -> bool:
         """Safety-tightening gate: an offer must clear the after-tax
         basis of the HIGHEST-basis open FIFO lot it would consume (not
         only a blended held-lot average).  With include_held_buffer the
         normal held-lot recoup cushion is also required; owner
-        slow-sell uses breakeven-only (never below basis).  Uncovered/
-        untracked quantities defer to the existing gates (returns True)."""
+        slow-sell uses breakeven-only (never below basis).  Tracked or
+        mixed stacks require COMPLETE verified FIFO worst-cost coverage;
+        SQL errors, malformed costs and extra untracked units fail
+        closed.  Only completely untracked (no open FIFO lot, no held
+        lot) legacy stacks defer to the existing gates."""
         try:
             price_i, qty_i = int(price), int(qty)
         except (TypeError, ValueError):
             return False
         if price_i <= 0 or qty_i <= 0:
             return False
-        worst = self._fifo_worst_unit_cost(item_id, qty_i)
-        if worst is None:
-            return True
+        status, worst = self._fifo_basis_coverage(item_id, qty_i)
+        if status == "error":
+            return False
+        if status == "insufficient":
+            return False
+        if status == "none":
+            try:
+                iid = int(item_id)
+            except (TypeError, ValueError):
+                return False
+            held_total = 0
+            for lot in self._held_lots():
+                if _int_or_none(lot.get("item_id")) != iid:
+                    continue
+                try:
+                    q = int(lot.get("qty") or 0)
+                    c = float(lot.get("cost_unit") or lot.get("cost") or 0)
+                except (TypeError, ValueError):
+                    return False
+                if q > 0 and c <= 0:
+                    return False
+                held_total += max(0, q)
+            if held_total <= 0:
+                return True  # completely untracked legacy stack
+            return held_total >= qty_i
+        if worst is None or worst <= 0:
+            return False
         try:
             margin = _econ_net(item_id, price_i) - float(worst)
             if margin < 0:
@@ -3746,10 +4908,15 @@ class Supervisor:
         try:
             v = self.ledger.kv_get(f"held_lots:{self.account}", []) or []
         except Exception:
+            self._held_lots_read_failed = True
             return []
+        self._held_lots_read_failed = False
         if isinstance(v, dict):
             return [dict(x) for x in v.values() if isinstance(x, dict)]
-        return [dict(x) for x in v if isinstance(x, dict)] if isinstance(v, list) else []
+        if isinstance(v, list):
+            return [dict(x) for x in v if isinstance(x, dict)]
+        self._held_lots_read_failed = True
+        return []
 
     def _save_held_lots(self, lots):
         self.ledger.kv_set(f"held_lots:{self.account}", list(lots))
@@ -3791,6 +4958,382 @@ class Supervisor:
                 lots.append(lot)
         self._save_held_lots(lots)
 
+    # -- durable pending sell-return intent + held-lot reconciliation ----------
+    def _pending_sell_returns_key(self) -> str:
+        return f"pending_sell_returns:{self.account}"
+
+    def _pending_sell_returns(self) -> list[dict]:
+        try:
+            v = self.ledger.kv_get(self._pending_sell_returns_key(), []) or []
+        except Exception:
+            return []
+        return [dict(x) for x in v if isinstance(x, dict)] if isinstance(v, list) else []
+
+    def _save_pending_sell_returns(self, entries) -> None:
+        self.ledger.kv_set(self._pending_sell_returns_key(),
+                          [dict(x) for x in (entries or [])])
+
+    def _record_pending_sell_return(self, offer, cost_unit=None):
+        """Persist return intent BEFORE any sell-offer cancel click so an
+        interrupt at any boundary cannot leave returned units invisible
+        to held-lot supervision."""
+        try:
+            if not isinstance(offer, dict):
+                return None
+            slot = offer.get("slot")
+            item_id = _int_or_none(offer.get("itemId"))
+            if slot not in USABLE_SLOTS or item_id is None:
+                return None
+            total = _int_or_none(offer.get("totalQuantity")) or 0
+            done = _int_or_none(offer.get("completedQuantity")) or 0
+            coll = _int_or_none(offer.get("collectedQuantity")) or 0
+            uncollected = max(0, total - done - coll)
+            if uncollected <= 0:
+                return None
+            placed_at = offer.get("placedAt")
+            placed_key = _placed_key(placed_at)
+            if placed_key is None:
+                placed_key = str(placed_at) if placed_at is not None else "unknown"
+            cost = cost_unit
+            if cost is None:
+                cost = self._sell_offer_cost_unit(offer)
+            entry = {
+                "slot": slot,
+                "placed_key": str(placed_key),
+                "item_id": int(item_id),
+                "item_name": offer.get("itemName"),
+                "qty": int(uncollected),
+                "cost_unit": (float(cost) if isinstance(cost, (int, float))
+                              and not isinstance(cost, bool) and cost > 0 else None),
+                "ts": time.time(),
+            }
+            entries = self._pending_sell_returns()
+            sig = (slot, str(placed_key), int(item_id))
+            if any((e.get("slot"), str(e.get("placed_key")),
+                    _int_or_none(e.get("item_id"))) == sig for e in entries):
+                return next(e for e in entries
+                            if (e.get("slot"), str(e.get("placed_key")),
+                                _int_or_none(e.get("item_id"))) == sig)
+            entries.append(entry)
+            self._save_pending_sell_returns(entries)
+            try:
+                self._audit_event("pending_sell_return_recorded",
+                                  slot=slot, item_id=item_id,
+                                  placed_key=str(placed_key),
+                                  qty=int(uncollected),
+                                  cost_unit=entry["cost_unit"])
+            except Exception:
+                pass
+            return entry
+        except Exception:
+            return None
+
+    def _drop_pending_sell_return(self, slot, placed_key, item_id,
+                                  audit_event=None, **audit_fields) -> bool:
+        removed = False
+        try:
+            entries = self._pending_sell_returns()
+            sig = (slot, str(placed_key), _int_or_none(item_id))
+            kept = [e for e in entries
+                    if (e.get("slot"), str(e.get("placed_key")),
+                        _int_or_none(e.get("item_id"))) != sig]
+            if len(kept) != len(entries):
+                self._save_pending_sell_returns(kept)
+                removed = True
+        except Exception:
+            return False
+        if removed and audit_event:
+            try:
+                self._audit_event(str(audit_event), slot=slot,
+                                  item_id=_int_or_none(item_id),
+                                  placed_key=str(placed_key),
+                                  **audit_fields)
+            except Exception:
+                pass
+        return removed
+
+    def _clear_pending_sell_return_if_original_active(
+            self, slot, placed_key, item_id, *, preclick=False) -> bool:
+        """Drop a pending sell-return intent when fresh trusted Bridge
+        shows the exact original offer still active (so no units were
+        returned).  Used immediately after an abort pre-click refusal or
+        a post-click no-cancel timeout, and only after re-reading Bridge."""
+        try:
+            if getattr(self, "_dry_run", True):
+                return False
+            sig = (slot, str(placed_key), _int_or_none(item_id))
+            if not any((e.get("slot"), str(e.get("placed_key")),
+                        _int_or_none(e.get("item_id"))) == sig
+                       for e in self._pending_sell_returns()):
+                return False
+            st = self._read_bridge()
+            if not isinstance(st, dict):
+                return False
+            if self._trust_errors(st):
+                return False
+            cur = None
+            for o in self._offers(st):
+                if isinstance(o, dict) and o.get("slot") == slot:
+                    cur = o
+                    break
+            if not isinstance(cur, dict):
+                return False
+            if self._offer_kind(cur) not in ("active_buy", "active_sell"):
+                return False
+            if _int_or_none(cur.get("itemId")) != _int_or_none(item_id):
+                return False
+            if str(_placed_key(cur.get("placedAt"))) != str(placed_key):
+                return False
+            event = ("pending_sell_return_cleared_noclick" if preclick
+                     else "pending_sell_return_cleared_active")
+            reason = ("abort pre-click refusal: no cancel click sent"
+                      if preclick else
+                      "original offer still active after abort attempt")
+            return self._drop_pending_sell_return(
+                slot, placed_key, item_id, audit_event=event, reason=reason)
+        except Exception:
+            return False
+
+    def _finalize_pending_sell_return(self, slot, placed_key, item_id,
+                                      item_name, qty, cost_unit,
+                                      state=None) -> int:
+        """After a verified sell cancel/collection, ensure the returned
+        units are durably in held_lots (delta only, never duplicate) and
+        clear the pending intent."""
+        added = 0
+        try:
+            qty_i = int(qty or 0)
+            if qty_i <= 0 or item_id is None:
+                self._drop_pending_sell_return(slot, placed_key, item_id)
+                return 0
+            pk = str(placed_key) if placed_key is not None else "unknown"
+            key = f"{pk}:{int(item_id)}"
+            existing = sum(int(l.get("qty") or 0) for l in self._held_lots()
+                           if str(l.get("key")) == key)
+            delta = max(0, qty_i - existing)
+            if delta > 0 and isinstance(cost_unit, (int, float)) \
+                    and not isinstance(cost_unit, bool) and cost_unit > 0:
+                self._add_held_lot(int(item_id), item_name, delta,
+                                   float(cost_unit), pk)
+                added = delta
+                try:
+                    self._audit_event("pending_sell_return_finalized",
+                                      slot=slot, item_id=int(item_id),
+                                      placed_key=pk, qty=added,
+                                      cost_unit=float(cost_unit))
+                except Exception:
+                    pass
+            self._drop_pending_sell_return(slot, pk, item_id)
+            return added
+        except Exception:
+            return added
+
+    def _reconcile_pending_sell_returns(self, state) -> list[str]:
+        """Resolve durable pending sell-return intents against fresh
+        trusted Bridge state.  Never sends input; unresolved intents stay
+        pending and block fresh buys until the stack is confirmed."""
+        out: list[str] = []
+        if getattr(self, "_dry_run", True):
+            return out
+        try:
+            entries = self._pending_sell_returns()
+        except Exception:
+            entries = []
+        if not entries or not isinstance(state, dict):
+            return out
+        try:
+            offers = self._offers(state)
+            by_slot = {o.get("slot"): o for o in offers if isinstance(o, dict)}
+            inv_loaded = bool((state.get("inventory") or {}).get("loaded"))
+        except Exception:
+            return out
+        kept: list[dict] = []
+        for e in entries:
+            try:
+                slot = e.get("slot")
+                pk = str(e.get("placed_key"))
+                item_id = _int_or_none(e.get("item_id"))
+                name = e.get("item_name")
+                qty = int(e.get("qty") or 0)
+                cost = e.get("cost_unit")
+                cur = by_slot.get(slot)
+                same_active = False
+                if isinstance(cur, dict):
+                    cur_state = str(cur.get("state") or "").upper()
+                    cur_item = _int_or_none(cur.get("itemId"))
+                    cur_pk = _placed_key(cur.get("placedAt"))
+                    if cur_state in ("SELLING", "BUYING") \
+                            and cur_item == item_id \
+                            and str(cur_pk) == pk:
+                        same_active = True
+                if same_active:
+                    # Cancel click never landed; original offer still live.
+                    try:
+                        self._audit_event("pending_sell_return_cleared_active",
+                                          slot=slot, item_id=item_id,
+                                          placed_key=pk)
+                    except Exception:
+                        pass
+                    out.append(f"pending sell return slot {slot} {name}: "
+                               "original offer still active - intent cleared")
+                    continue
+                if inv_loaded and item_id is not None and qty > 0:
+                    inv_qty = self._inventory_total_qty_in(state, item_id, name)
+                    if inv_qty > 0:
+                        pk_clean = pk if pk and pk != "None" else "unknown"
+                        key = f"{pk_clean}:{int(item_id)}"
+                        existing_key = sum(int(l.get("qty") or 0)
+                                           for l in self._held_lots()
+                                           if str(l.get("key")) == key)
+                        needed = max(0, qty - existing_key)
+                        if needed > 0 and isinstance(cost, (int, float)) \
+                                and not isinstance(cost, bool) and cost > 0:
+                            physical_room = max(0, inv_qty - existing_key)
+                            add_qty = min(needed, physical_room)
+                            if add_qty > 0:
+                                self._add_held_lot(int(item_id), name, add_qty,
+                                                   float(cost), pk_clean)
+                                try:
+                                    self._audit_event(
+                                        "pending_sell_return_reconciled",
+                                        slot=slot, item_id=int(item_id),
+                                        placed_key=pk_clean, qty=add_qty,
+                                        cost_unit=float(cost))
+                                except Exception:
+                                    pass
+                                out.append(f"pending sell return slot {slot} "
+                                           f"{name}: restored {add_qty}x to held lots")
+                        if existing_key + max(0, min(needed, max(0, inv_qty - existing_key))) >= qty \
+                                or existing_key >= qty:
+                            continue  # resolved; drop intent
+                kept.append(e)
+            except Exception:
+                kept.append(e)
+        try:
+            self._save_pending_sell_returns(kept)
+        except Exception:
+            pass
+        for e in kept:
+            out.append(f"pending sell return unresolved slot {e.get('slot')} "
+                       f"{e.get('item_name')} qty={e.get('qty')}: fresh inventory "
+                       "confirmation missing - fresh buys blocked")
+        return out
+
+    def _reconcile_missing_held_lots(self, state) -> list[str]:
+        """One-way safety net: open FIFO lots for an item with NO active
+        GE offer and physical inventory above tracked held-lot quantity
+        get a conservative held-lot entry keyed by their FIFO placement
+        key.  Fixes interrupted-return losses like Raw swordfish 1,698.
+        Never duplicates tracked lots or touches items with active offers."""
+        out: list[str] = []
+        if getattr(self, "_dry_run", True):
+            return out
+        if not isinstance(state, dict):
+            return out
+        inv = state.get("inventory")
+        if not isinstance(inv, dict) or inv.get("loaded") is not True:
+            return out
+        try:
+            offers = self._offers(state)
+            active_ids = {_int_or_none(o.get("itemId")) for o in offers
+                          if isinstance(o, dict)
+                          and self._offer_kind(o) not in ("empty", "unknown")}
+            active_ids.discard(None)
+        except Exception:
+            return out
+        try:
+            rows = self.ledger.conn.execute(
+                "SELECT item_id, placed_at_key, COALESCE(SUM(qty_remaining),0), "
+                "COALESCE(MAX(unit_cost),0) FROM lots "
+                "WHERE qty_remaining>0 AND COALESCE(account,'default')=? "
+                "GROUP BY item_id, placed_at_key ORDER BY item_id, placed_at_key",
+                (self.account,)).fetchall()
+        except Exception:
+            return out
+        try:
+            mapping = self._get_mapping()
+        except Exception:
+            mapping = {}
+        lots = self._held_lots()
+        tracked_by_item: dict[int, int] = {}
+        existing_qty_by_key: dict[str, int] = {}
+        for l in lots:
+            iid = _int_or_none(l.get("item_id"))
+            if iid is None:
+                continue
+            tracked_by_item[iid] = tracked_by_item.get(iid, 0) + int(l.get("qty") or 0)
+            if l.get("key") is not None:
+                _k = str(l.get("key"))
+                existing_qty_by_key[_k] = (
+                    existing_qty_by_key.get(_k, 0) + int(l.get("qty") or 0))
+        grouped: dict[int, list[tuple]] = {}
+        for item_id, pk, qty, cost in rows:
+            iid = _int_or_none(item_id)
+            if iid is None or iid in active_ids:
+                continue
+            grouped.setdefault(iid, []).append((pk, int(qty or 0), float(cost or 0)))
+        for iid, groups in grouped.items():
+            name = None
+            try:
+                ent = mapping.get(iid) if isinstance(mapping, dict) else None
+                if ent is not None:
+                    name = self._obj_field(ent, "name")
+            except Exception:
+                name = None
+            if not name:
+                try:
+                    for row in self._inventory_rows(state):
+                        rid = _int_or_none(row.get("id"))
+                        if rid in (iid, iid + 1):
+                            name = row.get("name")
+                            if name:
+                                break
+                except Exception:
+                    name = None
+            try:
+                physical = self._inventory_total_qty_in(state, iid, name)
+            except Exception:
+                physical = 0
+            tracked = int(tracked_by_item.get(iid, 0))
+            if physical <= tracked:
+                continue
+            for pk, qty, cost in groups:
+                if qty <= 0 or not pk or cost <= 0:
+                    continue
+                key = f"{pk}:{iid}"
+                room = physical - tracked
+                if room <= 0:
+                    continue
+                existing_qty = int(existing_qty_by_key.get(key, 0))
+                if key in existing_qty_by_key:
+                    # Top up a partially restored lot (e.g. reconcile ran
+                    # before a late fill event synced into the FIFO lot).
+                    add = min(room, max(0, int(qty) - existing_qty))
+                else:
+                    # New lot key: preserve the historical full-group rule.
+                    if room < qty:
+                        continue
+                    add = int(qty)
+                if add <= 0:
+                    continue
+                self._add_held_lot(iid, name or f"item {iid}", int(add),
+                                   cost, str(pk))
+                existing_qty_by_key[key] = existing_qty + int(add)
+                tracked += int(add)
+                tracked_by_item[iid] = tracked
+                try:
+                    self._audit_event("held_lot_auto_reconciled",
+                                      item_id=iid, item_name=name,
+                                      placed_key=str(pk), qty=int(add),
+                                      cost_unit=cost,
+                                      physical_inventory=physical)
+                except Exception:
+                    pass
+                out.append(f"held-lot reconcile: restored {int(add)}x {name} "
+                           f"at basis {cost:,.0f} (inventory {physical}, "
+                           "FIFO open lot missing from held tracking)")
+        return out
+
     def _known_held_max_cost(self, item_id) -> float | None:
         """Highest tracked held-lot unit cost for ``item_id`` (or None)."""
         vals = []
@@ -3822,10 +5365,13 @@ class Supervisor:
         if held is not None and held > 0:
             vals.append(float(held))
         try:
-            worst = self._fifo_worst_unit_cost(item_id, int(stack_qty))
+            _status, worst = self._fifo_basis_coverage(item_id, int(stack_qty))
         except Exception:
-            worst = None
-        if isinstance(worst, (int, float)) and not isinstance(worst, bool) and worst > 0:
+            _status, worst = "error", None
+        if _status == "error":
+            return None
+        if _status == "ok" and isinstance(worst, (int, float)) \
+                and not isinstance(worst, bool) and worst > 0:
             vals.append(float(worst))
         return max(vals) if vals else None
 
@@ -4167,6 +5713,7 @@ class Supervisor:
         return int(getattr(self.cfg, "min_cycle_profit_awake", 2000) or 0)
 
     def _equity_and_committed(self, state, offers=None):
+        self._accounting_incomplete = False
         coins = self._coins_from_state(state) if state is not None else None
         if offers is None and state is not None:
             offers = self._offers(state)
@@ -4179,20 +5726,52 @@ class Supervisor:
                     rem = _int_or_none(o.get("remainingQuantity")) or 0
                     price = _int_or_none(o.get("listedPrice")) or 0
                     open_reserved += rem * price
-                elif kind == "completed_sell":
-                    # Completed sale proceeds still sitting in GE boxes
-                    # are part of equity, but not yet in inventory coins.
+                elif kind in ("completed_sell", "active_sell", "cancelled_sell"):
+                    # Actual net fill proceeds not yet evidenced as collected
+                    # count in equity (never as spendable coins) for ALL sell
+                    # states, using ledger fills first and any lagging delta at
+                    # the listed price, minus evidenced collected coins.
                     try:
                         done = _int_or_none(o.get("completedQuantity")) or 0
                         price = _int_or_none(o.get("listedPrice")) or 0
                         iid = _int_or_none(o.get("itemId"))
+                        placed_key = _placed_key(o.get("placedAt"))
                         collected_coins = _int_or_none(o.get("collectedCoins")) or 0
-                        if done > 0 and price > 0:
-                            _net_u = _econ_net(iid, price) if iid is not None else price
+                        if done > 0:
+                            fills_qty = 0
+                            actual_net = 0.0
+                            try:
+                                rows = self.ledger.conn.execute(
+                                    "SELECT qty, unit_price, gp FROM fills "
+                                    "WHERE account=? AND item_id=? AND side='sell' "
+                                    "AND placed_at_key=? ORDER BY ts, id",
+                                    (self.account, iid, placed_key)).fetchall()
+                                for fq, fup, fgp in rows:
+                                    fq_i = int(fq or 0)
+                                    if fq_i <= 0:
+                                        continue
+                                    fills_qty += fq_i
+                                    up = _int_or_none(fup)
+                                    if up is not None and up > 0:
+                                        net_u = _econ_net(iid, up)
+                                        actual_net += fq_i * float(net_u)
+                                    else:
+                                        actual_net += float(fgp or 0)
+                            except Exception:
+                                self._accounting_incomplete = True
+                            if fills_qty < done:
+                                if price > 0:
+                                    _net_u = _econ_net(iid, price) if iid is not None else price
+                                    actual_net += (done - fills_qty) * float(_net_u)
+                                else:
+                                    self._accounting_incomplete = True
+                            elif fills_qty == 0 and price > 0 and actual_net <= 0:
+                                _net_u = _econ_net(iid, price) if iid is not None else price
+                                actual_net = done * float(_net_u)
                             uncollected_sale_net += max(
-                                0, int(round(done * float(_net_u))) - collected_coins)
+                                0, int(round(actual_net)) - collected_coins)
                     except Exception:
-                        pass
+                        self._accounting_incomplete = True
         # Held-lot basis counted ONCE.  kv held lots and ledger open FIFO
         # lots describe overlapping units (ledger lots are created on buy
         # fills; kv held lots on collection/return).  Per item, count the
@@ -4212,6 +5791,8 @@ class Supervisor:
                     kv_by_item[iid] += q * c
             except Exception:
                 continue
+        if getattr(self, "_held_lots_read_failed", False):
+            self._accounting_incomplete = True
         ledger_by_item: dict[int, float] = _dd(float)
         try:
             rows = self.ledger.conn.execute(
@@ -4223,7 +5804,9 @@ class Supervisor:
                 if _i is not None:
                     ledger_by_item[_i] = max(0.0, float(basis or 0))
         except Exception:
-            # Conservative fallback: never drop known held basis.
+            # Conservative fallback: never drop known held basis, but
+            # flag incomplete accounting so fresh exposure is blocked.
+            self._accounting_incomplete = True
             ledger_by_item = {}
             try:
                 for l in self._held_lots():
@@ -4964,11 +6547,68 @@ class Supervisor:
         lim = _int_or_none(lim)
         return lim if lim is not None else fallback
 
+    def _sleep_buy_mode(self, horizon=None) -> bool:
+        mode = str(getattr(self, "mode", "awake") or "").strip().lower()
+        return (mode in ("sleep", "overnight", "night")
+                or str(horizon or "").strip().lower() == "overnight")
+
+    def _sleep_limit_capacity(self, remaining, limit) -> int:
+        """Usable sleep-buy unit capacity across multi-4h windows."""
+        fn = getattr(getattr(self, "cfg", None),
+                     "sleep_buy_limit_capacity", None)
+        if callable(fn):
+            try:
+                return int(fn(remaining, limit))
+            except Exception:
+                pass
+        lim = int(limit or 0)
+        if lim <= 0:
+            return 0
+        rem = max(0, int(remaining or 0))
+        windows = max(1, int(getattr(
+            getattr(self, "cfg", None), "sleep_buy_limit_windows", 3) or 1))
+        return rem + (windows - 1) * lim
+
+    def _sleep_per_item_cap_gp(self) -> int:
+        cfg = getattr(self, "cfg", None)
+        lim = _int_or_none(getattr(cfg, "sleep_per_item_cap_gp",
+                                   getattr(cfg, "per_item_cap_gp", 1_000_000)))
+        return int(lim) if lim is not None and lim > 0 else 1_000_000
+
+    def _remaining_buy_limit(self, item_id, limit) -> int:
+        """Remaining 4h buy limit including verified family variants.
+
+        Raises on a configured provider lookup failure or ledger error so
+        callers fail closed (no unverified item-only fallback)."""
+        fam = None
+        provider = getattr(self, "buy_limit_family_provider", None)
+        if callable(provider):
+            raw = provider(item_id)
+            if raw is not None:
+                fam = [int(x) for x in raw]
+                if int(item_id) not in fam:
+                    fam.append(int(item_id))
+        kw = {"account": self.account, "include_reservations": True}
+        if fam:
+            kw["family_ids"] = fam
+        try:
+            return int(self.ledger.remaining_limit(item_id, limit, **kw))
+        except TypeError:
+            if fam:
+                raise
+            try:
+                return int(self.ledger.remaining_limit(item_id, limit,
+                                                       account=self.account))
+            except TypeError:
+                return int(self.ledger.remaining_limit(item_id, limit))
+
     def _ranked(self, state=None, coins=None, offers=None, committed_gp=None,
                 equity=None, held_ids=None):
         """Ranked candidates via the cached PricesClient.  Raises on
         network failure (callers fail closed); returns [] when there is
         no usable equity."""
+        if self._operator_stop_requested():
+            return []
         _demoted = self._low_fill_demoted_ids_cached()
         if self._candidates is not None and state is None and coins is None \
                 and (time.time() - self._candidates_at) < RANK_TTL_S and held_ids is None \
@@ -4979,6 +6619,8 @@ class Supervisor:
             return self._candidates
         if state is not None:
             eq, committed, fresh_coins = self._equity_and_committed(state, offers)
+            if getattr(self, "_accounting_incomplete", False):
+                return []
             if equity is None:
                 equity = eq
             if committed_gp is None:
@@ -5062,6 +6704,8 @@ class Supervisor:
             _kept = []
             _rej = []
             for _c in cands:
+                if self._operator_stop_requested():
+                    return []
                 _iid = _int_or_none(getattr(_c, "item_id", None))
                 _bp = _int_or_none(getattr(_c, "buy_price", None))
                 _sp = _int_or_none(getattr(_c, "sell_price", None))
@@ -5548,17 +7192,35 @@ class Supervisor:
 
         # Bounded collection retries (same slot): re-open the offer view
         # and click the safe boxes again when the first pass left the
-        # offer uncollected. Never retries if Bridge already shows EMPTY.
+        # offer uncollected. Never retries if Bridge already shows EMPTY
+        # or an unexpected cross-slot collection payout was detected.
         ok = False
+        cross_slot = None
         _max_collect_tries = 3
         _attempt_timeout = min(float(self._collect_timeout_s), 5.0)
+        _collect_kw = {
+            "expected_item_id": item_id,
+            "expected_listed_price": _int_or_none(before_offer.get("listedPrice")),
+            "expected_placed_at": before_offer.get("placedAt"),
+            "expected_total_quantity": _int_or_none(before_offer.get("totalQuantity")),
+        }
         for _ctry in range(1, _max_collect_tries + 1):
+            try:
+                setattr(self.client, "last_collect_cross_slot", None)
+            except Exception:
+                pass
             if kind == "completed_sell" and callable(getattr(self.client, "collect_offer_coins", None)):
-                self._call_client("collect_offer_coins", slot, expected_item_id=item_id)
+                self._call_client("collect_offer_coins", slot, **_collect_kw)
             else:
-                self._call_client("collect_offer", slot, expected_item_id=item_id)
+                self._call_client("collect_offer", slot, **_collect_kw)
+            cross_slot = getattr(self.client, "last_collect_cross_slot", None)
+            if cross_slot:
+                break
             ok = self._wait_bridge(_pred, _attempt_timeout)
             if ok:
+                break
+            cross_slot = getattr(self.client, "last_collect_cross_slot", None)
+            if cross_slot:
                 break
             # If Bridge now shows the slot EMPTY without evidence, do
             # not click the offer view again; fail closed on evidence.
@@ -5572,6 +7234,27 @@ class Supervisor:
                         break
                 except Exception:
                     pass
+        if cross_slot:
+            _msg = (f"slot {slot}: UNEXPECTED cross-slot collection during {kind} "
+                    f"collect ({cross_slot}); stopped retries, reconciling board")
+            self._log_msg(_msg)
+            self._audit_event("collect_cross_slot_detected", slot=slot,
+                              kind=kind, detail=str(cross_slot))
+            fresh = self._read_bridge()
+            try:
+                self._sync_events(fresh)
+            except Exception:
+                pass
+            try:
+                if isinstance(fresh, dict):
+                    raw = fresh.get("grandExchange", {}).get("offers", {})
+                    if isinstance(raw, dict):
+                        self.ledger.reconcile_board(
+                            {str(k): v for k, v in raw.items()},
+                            account=self.account, now_ts=int(time.time()))
+            except Exception:
+                pass
+            return False, fresh
         fresh = holder.get("state") or self._read_bridge()
         if not ok:
             self._safe_save_failure(f"collect_unverified_slot_{slot}",
@@ -5618,7 +7301,8 @@ class Supervisor:
                                     qty, price, placed_at_ms, horizon=None,
                                     mode=None, ref_L=None, ref_H=None,
                                     ref_vb=None, ref_vs=None,
-                                    candidate_context=None):
+                                    candidate_context=None,
+                                    decision_context=None):
         """Shadow-only verified-placement telemetry (fail-open).
 
         Never affects placement/pricing/sizing: every failure is
@@ -5667,13 +7351,15 @@ class Supervisor:
                 posture = "unknown"
             if posture == "penny":
                 if is_sleep:
-                    share = float(getattr(cfg, "share_penny_sleep", 0.15))
+                    share = float(getattr(cfg, "share_penny_sleep", 0.25))
                 elif is_afk:
                     share = float(getattr(cfg, "share_penny_afk", 0.20))
                 else:
                     share = float(getattr(cfg, "share_penny_awake", 0.25))
             elif posture == "join":
-                share = float(getattr(cfg, "share_join", 0.10))
+                share = float(getattr(cfg, "sleep_queue_share", 0.25)
+                              if is_sleep else
+                              getattr(cfg, "share_join", 0.10))
             else:
                 share = float(getattr(cfg, "assumed_queue_share", 0.10))
             dir_vol = ref_vb if side == "buy" else ref_vs
@@ -5701,6 +7387,28 @@ class Supervisor:
                     snapshot = None
             _pk = _placed_key(placed_at_ms)
             _ts = int(_to_ms(placed_at_ms) // 1000) if _to_ms(placed_at_ms) else int(time.time())
+            _fresh_ts = {}
+            try:
+                lat = self._latest_for(item_id)
+                _fresh_ts["high_time"] = _int_or_none(getattr(lat, "high_time", None))
+                _fresh_ts["low_time"] = _int_or_none(getattr(lat, "low_time", None))
+            except Exception:
+                pass
+            try:
+                fm_map = self.prices.five_min()
+                fm = fm_map.get(item_id) if isinstance(fm_map, dict) else None
+                _fresh_ts["five_min_ts"] = _int_or_none(getattr(fm, "timestamp", None))
+            except Exception:
+                pass
+            _payload = {"source": "supervisor_verified_placement"}
+            if isinstance(decision_context, dict) and decision_context:
+                _payload["decision"] = decision_context
+            if _fresh_ts:
+                _payload["quote_ts"] = _fresh_ts
+            if side == "buy":
+                _last_thesis = getattr(self, "_last_confirm_thesis", None)
+                if isinstance(_last_thesis, dict):
+                    _payload["confirm_thesis"] = _last_thesis
             row = {
                 "account": getattr(self, "account", "default"),
                 "slot": _int_or_none(slot),
@@ -5726,7 +7434,7 @@ class Supervisor:
                 "ts": _ts,
                 "hour_of_day": int(time.gmtime(_ts).tm_hour),
                 "candidate_snapshot_json": snapshot,
-                "payload_json": {"source": "supervisor_verified_placement"},
+                "payload_json": _payload,
             }
             return fn(row)
         except Exception:
@@ -5740,6 +7448,8 @@ class Supervisor:
         plan is upserted/merged with horizon = explicit ``horizon`` or
         ("patient_sell" when patient_sell_enabled else None), mode and
         the Bridge ``placedAt`` (probe sells pass horizon="probe")."""
+        if self._operator_stop_requested():
+            return False, None
         if self._is_sell_skipped(item_id):
             return False, None  # recent clean pre-Confirm refusal: don't hammer the setup
         entry_slot = None
@@ -5868,14 +7578,24 @@ class Supervisor:
                             planned_sell=None, ref_L=None, ref_H=None,
                             horizon=None, ref_vb=None, ref_vs=None,
                             apply_skip_cooldown: bool = True,
-                            candidate_context=None):
+                            candidate_context=None, expected_eta_h=None,
+                            decision_context=None):
         """ setup_buy_offer + Bridge post-Confirm verification + plan
         persistence.  Returns (ok, offer|None, reason)."""
+        if self._operator_stop_requested():
+            return False, None, "operator control pending"
         icon = self._icon_for(item_id)
         self._safe_record_debug(f"pre_buy_slot_{slot}",
                                 {"slot": slot, "itemId": item_id, "qty": qty, "price": price})
         _prev_pending = getattr(self, "_pending_buy_thesis", None)
+        _prev_context = getattr(self, "_pending_buy_context", None)
         self._pending_buy_thesis = (item_id, int(price), planned_sell)
+        self._last_confirm_thesis = None
+        self._pending_buy_context = {
+            "item_id": item_id, "price": int(price), "qty": int(qty),
+            "horizon": horizon, "planned_sell": planned_sell,
+            "expected_eta_h": expected_eta_h, "mode": self.mode,
+        }
         try:
             result = self._call_client(
                 "setup_buy_offer", item_name, int(qty), int(price),
@@ -5890,6 +7610,7 @@ class Supervisor:
             return False, None, f"preclick_refusal: {e}"
         finally:
             self._pending_buy_thesis = _prev_pending
+            self._pending_buy_context = _prev_context
         # Legacy/fake clients without the attribute default to the
         # strict post-Confirm path (attempted=True).  A clean
         # pre-Confirm refusal (Confirm never clicked AND the Bridge
@@ -5951,7 +7672,8 @@ class Supervisor:
             qty=qty, price=price,
             placed_at_ms=offer.get("placedAt") if isinstance(offer, dict) else None,
             horizon=horizon, mode=self.mode, ref_L=ref_L, ref_H=ref_H,
-            ref_vb=ref_vb, ref_vs=ref_vs, candidate_context=candidate_context)
+            ref_vb=ref_vb, ref_vs=ref_vs, candidate_context=candidate_context,
+            decision_context=decision_context)
         self._safe_record_debug(f"post_buy_slot_{slot}",
                                 {"slot": slot, "itemId": item_id, "qty": qty, "price": price})
         return True, offer, ""
@@ -6025,6 +7747,11 @@ class Supervisor:
             self.client.before_buy_confirm = _wrapper
         except Exception:
             pass
+        if getattr(self, "buy_limit_family_provider", None) is not None:
+            try:
+                self.client.buy_limit_family_provider = self.buy_limit_family_provider
+            except Exception:
+                pass
 
     def _before_buy_confirm(self, *args, **kwargs) -> bool:
         """Pre-Confirm gate: fresh trusted Bridge state, fresh coins
@@ -6057,6 +7784,23 @@ class Supervisor:
         slot = _int_or_none(_pos_vals.get("slot_index"))
         state = (kwargs.get("bridge_state") or kwargs.get("state")
                  or _pos_vals.get("bridge_state") or self._read_bridge())
+        # Mode for this hook call: GEClient passes the normalized buy mode
+        # as the 5th positional arg / ``mode`` kwarg.  Fall back to the
+        # Supervisor mode and pending placement context for direct calls.
+        _mode_arg = kwargs.get("mode")
+        if _mode_arg is None and len(args) >= 5:
+            _mode_arg = args[4]
+        _mode_norm = str(_mode_arg or "").strip().lower()
+        _sleep_buy = _mode_norm in ("sleep", "overnight", "night")
+        if not _mode_norm:
+            _sleep_buy = self._sleep_buy_mode()
+        if not _sleep_buy:
+            _pctx = getattr(self, "_pending_buy_context", None)
+            if isinstance(_pctx, dict):
+                _pctx_mode = str(_pctx.get("mode") or "").strip().lower()
+                _pctx_horizon = str(_pctx.get("horizon") or "").strip().lower()
+                _sleep_buy = (_pctx_mode in ("sleep", "overnight", "night")
+                              or _pctx_horizon in ("sleep", "overnight", "night"))
         self._sync_health_baseline_to_client()
         if not isinstance(state, dict):
             return False
@@ -6072,20 +7816,43 @@ class Supervisor:
                 return False
         except Exception:
             return False
+        if self._pending_sell_returns():
+            return False
+        _cap_paused, _held_basis, _held_stacks = self._held_inventory_cap_status(
+            state, update=False)
+        if getattr(self, "_accounting_incomplete", False) \
+                or (not _sleep_buy and _cap_paused):
+            return False
         equity, committed, _ = self._equity_and_committed(state)
+        if getattr(self, "_accounting_incomplete", False):
+            return False
         if equity <= 0:
             equity = float(coins) + committed
         total = qty * price
         if total > coins - self._buffer_for(equity):
             return False
-        frac = self._exposure_frac()
+        if not _sleep_buy:
+            # Awake held-inventory basis cap / headroom (sleep buys are
+            # intentionally exempt, matching the sleep cycle placement path).
+            _basis_cap = int(getattr(self.cfg, "max_held_inventory_basis_gp", 0) or 0)
+            if _basis_cap > 0 and float(_held_basis) + total > float(_basis_cap):
+                return False
+        if _sleep_buy:
+            try:
+                frac = float(getattr(self.cfg, "exposure_frac_sleep", 0.40) or 0.40)
+            except (TypeError, ValueError):
+                frac = 0.40
+        else:
+            frac = self._exposure_frac()
         if committed + total > frac * equity:
             return False
+        _cap_gp = (float(self._sleep_per_item_cap_gp()) if _sleep_buy
+                   else float(getattr(self.cfg, "per_item_cap_gp", 1_000_000) or 1_000_000))
         per_item = min(float(getattr(self.cfg, "per_item_cap_frac_effective", 0.25)) * equity,
-                       float(getattr(self.cfg, "per_item_cap_gp", 1_000_000) or 1_000_000)) \
+                       _cap_gp) \
             if hasattr(self.cfg, "per_item_cap_frac_effective") else min(
                 float(getattr(self.cfg, "per_item_cap_frac", 0.25) or 0.25) * equity,
-                float(getattr(self.cfg, "per_item_cap_gp", 1_000_000) or 1_000_000))
+                _cap_gp)
         if total > per_item:
             return False
         if item_id is not None:
@@ -6099,9 +7866,9 @@ class Supervisor:
                     return False
                 if bool(getattr(self.cfg, "f2p_only", True)):
                     if isinstance(_ment, dict):
-                        # Test/manual mapping shims may omit members; if
-                        # present it must be explicitly false.
-                        if "members" in _ment and _ment.get("members") is not False:
+                        # Explicit F2P required on production paths: a
+                        # shim missing 'members' fails closed.
+                        if _ment.get("members") is not False:
                             return False
                     elif getattr(_ment, "members", None) is not False:
                         return False
@@ -6118,10 +7885,11 @@ class Supervisor:
             limit = self._mapping_limit(item_id)
             if limit is not None:
                 try:
-                    rem = self.ledger.remaining_limit(item_id, limit, account=self.account,
-                                                       include_reservations=True)
-                except TypeError:
-                    rem = self.ledger.remaining_limit(item_id, limit)
+                    rem = self._remaining_buy_limit(item_id, limit)
+                except Exception:
+                    return False
+                if _sleep_buy:
+                    rem = self._sleep_limit_capacity(rem, limit)
                 if int(rem) < qty:
                     return False
             offers = self._offers(state)
@@ -6134,9 +7902,78 @@ class Supervisor:
                 if _int_or_none(lot.get("item_id")) == item_id:
                     return False
             _pending = getattr(self, "_pending_buy_thesis", None)
-            if _pending and _pending[2] is not None \
+            _ctx = getattr(self, "_pending_buy_context", None)
+            _horizon = str((_ctx or {}).get("horizon") or "").strip().lower() \
+                if isinstance(_ctx, dict) else ""
+            _is_probe = _horizon == "probe"
+            if isinstance(_ctx, dict) and _ctx:
+                # Production placement: thesis tuple must be present and
+                # bound to THIS item and price; only approved probe buys
+                # (horizon=probe) may omit a sell plan. Everything else
+                # rechecks on the final Confirm quantity/price and the
+                # adjusted ask, re-applying absolute profit/size floors.
+                if not _pending or _int_or_none(_pending[0]) != item_id \
+                        or _int_or_none(_pending[1]) != price:
+                    self._audit_event("buy_confirm_thesis_missing",
+                                      item_id=item_id, price=price, qty=qty)
+                    return False
+                if _pending[2] is None:
+                    if not _is_probe:
+                        return False
+                else:
+                    _ok_t, _adj_sell, _why_t = self._buy_sell_thesis_recheck(
+                        item_id, price, _pending[2])
+                    if not _ok_t or _adj_sell is None:
+                        self._audit_event("buy_confirm_thesis_refused",
+                                          item_id=item_id, price=price,
+                                          qty=qty, why=str(_why_t))
+                        return False
+                    _margin_adj = _econ_net(item_id, int(_adj_sell)) - int(price)
+                    _cycle_profit = int(qty) * int(_margin_adj)
+                    _ov = int(qty) * int(price)
+                    if _cycle_profit < int(self._min_cycle_profit()):
+                        self._audit_event(
+                            "buy_confirm_thesis_refused", item_id=item_id,
+                            price=price, qty=qty, adj_sell=int(_adj_sell),
+                            cycle_profit=_cycle_profit, floor=self._min_cycle_profit())
+                        return False
+                    if _ov < int(getattr(self.cfg, "min_order_value_gp", 0) or 0):
+                        return False
+                    _eta = (_ctx or {}).get("expected_eta_h")
+                    if isinstance(_eta, (int, float)) and not isinstance(_eta, bool) \
+                            and _eta > 0:
+                        _rate = _cycle_profit / float(_eta)
+                        _min_rate = float(getattr(
+                            self.cfg, "min_profit_per_slot_hour_gp", 0.0) or 0.0)
+                        if _min_rate > 0 and _rate < _min_rate:
+                            self._audit_event(
+                                "buy_confirm_thesis_refused", item_id=item_id,
+                                price=price, qty=qty, adj_sell=int(_adj_sell),
+                                rate=round(_rate, 2), min_rate=_min_rate)
+                            return False
+                    try:
+                        self._last_confirm_thesis = {
+                            "item_id": item_id,
+                            "price": int(price), "qty": int(qty),
+                            "planned_sell": _pending[2],
+                            "adj_sell": int(_adj_sell),
+                            "margin_unit": int(_margin_adj),
+                            "cycle_profit": int(_cycle_profit),
+                            "order_value_gp": int(_ov),
+                            "expected_eta_h": _eta,
+                            "mode": self.mode, "ts": time.time(),
+                        }
+                        self._audit_event(
+                            "buy_confirm_thesis_ok", item_id=item_id,
+                            price=price, qty=qty, adj_sell=int(_adj_sell),
+                            cycle_profit=_cycle_profit,
+                            expected_eta_h=_eta)
+                    except Exception:
+                        pass
+            elif _pending and _pending[2] is not None \
                     and _int_or_none(_pending[0]) == item_id \
                     and _int_or_none(_pending[1]) == price:
+                # Direct/legacy hook call without production context.
                 _ok_t, _adj_sell, _why_t = self._buy_sell_thesis_recheck(
                     item_id, price, _pending[2])
                 if not _ok_t:
@@ -6208,6 +8045,233 @@ class Supervisor:
         except Exception:
             pass
 
+    def _main_collect_inventory_ok(self, state) -> bool:
+        """Conservative headroom check before GE-main Collect: main Collect
+        sweeps every collectable item box (completed offers AND partial
+        fills on active buys), so require free inventory slots above the
+        reserve for every distinct item that is not already stacked."""
+        try:
+            free = self._inventory_free_slots(state)
+            raw_res = getattr(self.cfg, "min_inventory_free_slots", 3)
+            reserve = max(0, int(3 if raw_res is None else raw_res))
+            need: set[int] = set()
+            for o in self._offers(state):
+                kind = self._offer_kind(o)
+                if kind in ("empty", "unknown"):
+                    continue
+                iid = _int_or_none(o.get("itemId"))
+                if iid is None:
+                    continue
+                has_item_box = False
+                if kind in ("active_buy", "completed_buy", "cancelled_buy"):
+                    done = _int_or_none(o.get("completedQuantity")) or 0
+                    coll = _int_or_none(o.get("collectedQuantity")) or 0
+                    has_item_box = done > coll
+                elif kind == "cancelled_sell":
+                    total = _int_or_none(o.get("totalQuantity")) or 0
+                    done = _int_or_none(o.get("completedQuantity")) or 0
+                    has_item_box = (total - done) > 0
+                if has_item_box:
+                    try:
+                        if self._inventory_entry_in(
+                                state, iid, o.get("itemName")) is None:
+                            need.add(int(iid))
+                    except Exception:
+                        return False
+            if need and (free - reserve) < len(need):
+                return False
+            return True
+        except Exception:
+            return False
+
+    def _collect_completed_via_main(self, completed_offers, pre_state=None):
+        """One-click GE-main Collect for fully completed offers.
+
+        Returns ``(actions, handled_slots, fresh_state)``.  Uses the
+        GEClient.collect_main_menu primitive when available; verifies
+        every targeted slot reaches EMPTY with fresh Bridge collection
+        evidence, syncs/reconciles the ledger, then runs the normal
+        post-collection sell-leg/round-trip logic.  Any refusal/unsafe
+        condition returns handled_slots=[] so the caller falls back to
+        the existing per-slot offer-view path."""
+        actions: list[str] = []
+        handled: set[int] = set()
+        if self._dry_run or not completed_offers:
+            return actions, handled, None
+        client = self.client
+        if not callable(getattr(client, "collect_main_menu", None)):
+            return actions, handled, None
+        state = pre_state
+        if not isinstance(state, dict):
+            state, errs = self._trusted_state()
+            if state is None or errs:
+                return actions, handled, None
+        offers = self._offers(state)
+        # Main Collect also sweeps cancelled-offer boxes; leave those to
+        # the dedicated verified offer-view collector.
+        if any(self._offer_kind(o) in ("cancelled_buy", "cancelled_sell")
+               for o in offers):
+            return actions, handled, None
+        if self._inventory_reserve_status(state)[0]:
+            return actions, handled, None
+        if not self._main_collect_inventory_ok(state):
+            return actions, handled, None
+
+        def _matches(cur, expected):
+            if not isinstance(cur, dict) or not isinstance(expected, dict):
+                return False
+            if self._offer_kind(cur) != self._offer_kind(expected):
+                return False
+            if self._offer_kind(cur) not in ("completed_buy", "completed_sell"):
+                return False
+            if _int_or_none(cur.get("itemId")) != _int_or_none(expected.get("itemId")):
+                return False
+            if _placed_key(cur.get("placedAt")) != _placed_key(expected.get("placedAt")):
+                return False
+            return True
+
+        targets = []
+        for o in completed_offers:
+            slot = o.get("slot") if isinstance(o, dict) else None
+            if slot not in USABLE_SLOTS:
+                continue
+            cur = offers[slot] if slot < len(offers) else {}
+            if _matches(cur, o):
+                targets.append(cur)
+        if not targets:
+            return actions, handled, None
+        # Fresh pre-click trust/identity gate.
+        state2, errs2 = self._trusted_state()
+        if state2 is None or errs2:
+            return actions, handled, None
+        offers2 = self._offers(state2)
+        verified = []
+        for o in targets:
+            slot = o.get("slot")
+            cur = offers2[slot] if slot in USABLE_SLOTS else {}
+            if _matches(cur, o):
+                verified.append(cur)
+        if not verified:
+            return actions, handled, None
+        if self._inventory_reserve_status(state2)[0] \
+                or not self._main_collect_inventory_ok(state2):
+            return actions, handled, None
+        slots = sorted({int(o.get("slot")) for o in verified})
+        action_start_ms = int(time.time() * 1000)
+        self._safe_record_debug("pre_collect_main", {"slots": slots})
+        try:
+            setattr(client, "last_collect_main_clicked", False)
+        except Exception:
+            pass
+        try:
+            self._call_client("collect_main_menu", slots=slots)
+        except Exception as e:
+            actions.append(
+                f"GE main Collect click failed safely ({e!r}) - "
+                "falling back to offer-view collection")
+            return actions, handled, None
+        if not bool(getattr(client, "last_collect_main_clicked", False)):
+            return actions, handled, None
+        holder = {"state": None}
+
+        def _pred():
+            st = self._read_bridge()
+            holder["state"] = st
+            if not isinstance(st, dict):
+                return False
+            evs = self._events_since(max(0, action_start_ms - 2000))
+            return all(self._collection_confirmed(
+                o, st, evs, action_start_ms) for o in verified)
+
+        timeout_s = max(2.0, min(float(self._collect_timeout_s), 8.0))
+        ok_all = self._wait_bridge(_pred, timeout_s)
+        fresh = holder.get("state") or self._read_bridge()
+        if not isinstance(fresh, dict):
+            actions.append(
+                "GE main Collect clicked but Bridge state unavailable to "
+                "verify - will reconcile next cycle")
+            handled.update(slots)
+            return actions, handled, fresh
+        try:
+            self._sync_events(fresh)
+        except Exception:
+            pass
+        evs = self._events_since(max(0, action_start_ms - 2000))
+        confirmed = []
+        unconfirmed = []
+        for o in verified:
+            slot = o.get("slot")
+            if self._collection_confirmed(o, fresh, evs, action_start_ms):
+                confirmed.append(o)
+                handled.add(slot)
+            else:
+                cur = self._offers(fresh)[slot] if slot in USABLE_SLOTS else {}
+                if str((cur or {}).get("state") or "").upper() == "EMPTY":
+                    handled.add(slot)
+                unconfirmed.append(o)
+        board_offers = {}
+        try:
+            if isinstance(fresh, dict):
+                raw = fresh.get("grandExchange", {}).get("offers", {})
+                if isinstance(raw, dict):
+                    board_offers = {str(k): v for k, v in raw.items()}
+            for o in confirmed:
+                slot = o.get("slot")
+                cur = self._offers(fresh)[slot] if slot in USABLE_SLOTS else {}
+                board_offers[str(slot)] = (
+                    cur if isinstance(cur, dict)
+                    and cur.get("state") == "EMPTY"
+                    else {"state": "EMPTY", "slot": slot})
+            self.ledger.reconcile_board(board_offers, account=self.account,
+                                        now_ts=int(time.time()))
+        except TypeError:
+            try:
+                self.ledger.reconcile_board(board_offers)
+            except Exception:
+                pass
+        except Exception:
+            pass
+        for o in confirmed:
+            kind = self._offer_kind(o)
+            slot = o.get("slot")
+            name = o.get("itemName")
+            if kind == "completed_sell":
+                self._maybe_record_round_trip(o)
+                actions.append(
+                    f"slot {slot}: collected sell proceeds for {name} via "
+                    "GE main Collect (verified Bridge EMPTY)")
+            else:
+                actions.append(self._finish_collected_buy_and_sell(o, o, fresh))
+                fresh = self._read_bridge() or fresh
+        for o in unconfirmed:
+            actions.append(
+                f"slot {o.get('slot')}: main Collect NOT verified for "
+                f"{o.get('itemName')} - reconciling next cycle")
+        if unconfirmed:
+            self._safe_save_failure(
+                "collect_main_unverified",
+                f"confirmed={[o.get('slot') for o in confirmed]} "
+                f"unconfirmed={[o.get('slot') for o in unconfirmed]}")
+            try:
+                self._audit_event(
+                    "collect_main_unverified",
+                    confirmed=[o.get("slot") for o in confirmed],
+                    unconfirmed=[o.get("slot") for o in unconfirmed])
+            except Exception:
+                pass
+        elif confirmed:
+            try:
+                self._audit_event(
+                    "collect_main_ok", slots=[o.get("slot") for o in confirmed],
+                    verified_all=bool(ok_all))
+            except Exception:
+                pass
+        self._safe_record_debug(
+            "post_collect_main",
+            {"slots": slots,
+             "confirmed": [o.get("slot") for o in confirmed]})
+        return actions, handled, fresh
+
     def _collect_completed_buy_and_sell(self, offer: dict) -> str:
         slot = offer.get("slot")
         item_id = _int_or_none(offer.get("itemId"))
@@ -6232,12 +8296,20 @@ class Supervisor:
             cur = self._offers(pre_state)[slot] if slot in USABLE_SLOTS else {}
             if _int_or_none(cur.get("itemId")) == item_id and cur.get("placedAt") is not None:
                 before = cur
-        expected_uncollected = max(0, (before.get("completedQuantity") or 0)
-                                   - (before.get("collectedQuantity") or 0))
         ok, fresh = self._collect_verified(before, "completed_buy")
         if not ok:
             return (f"slot {slot}: buy collection NOT verified for {name} - "
                     "not selling; will retry next cycle")
+        return self._finish_collected_buy_and_sell(offer, before, fresh)
+
+    def _finish_collected_buy_and_sell(self, offer, before, fresh) -> str:
+        """Post-collection accounting + sell leg for a completed buy whose
+        collection (offer-view or main Collect) is already verified."""
+        slot = offer.get("slot")
+        item_id = _int_or_none(offer.get("itemId"))
+        name = offer.get("itemName")
+        expected_uncollected = max(0, (before.get("completedQuantity") or 0)
+                                   - (before.get("collectedQuantity") or 0))
         # Attributable quantity: uncollected-before, bounded by ledger
         # fills minus previously allocated units.
         placed_key = _placed_key(before.get("placedAt"))
@@ -6396,10 +8468,34 @@ class Supervisor:
                     return (f"slot {slot}: collected cancelled buy {label}; "
                             f"{reconciled} attributable units tracked as held lot")
             return f"slot {slot}: collected cancelled buy {label} (verified EMPTY)"
+        if kind == "cancelled_sell":
+            placed_key = _placed_key(before.get("placedAt"))
+            total_q = _int_or_none(before.get("totalQuantity")) or 0
+            done_q = _int_or_none(before.get("completedQuantity")) or 0
+            returned = max(0, total_q - done_q)
+            if returned > 0 and item_id is not None:
+                cost_unit = None
+                try:
+                    cost_unit = self._sell_offer_cost_unit(before)
+                except Exception:
+                    cost_unit = None
+                if cost_unit is None:
+                    try:
+                        cost_unit = self._fifo_worst_unit_cost(item_id, returned)
+                    except Exception:
+                        cost_unit = None
+                if cost_unit is not None:
+                    added = self._finalize_pending_sell_return(
+                        slot, placed_key, item_id, name, returned,
+                        float(cost_unit), state=pre_state)
+                    if added > 0:
+                        return (f"slot {slot}: collected cancelled sell {label}; "
+                                f"{added} returned units restored to held lots")
         return f"slot {slot}: collected cancelled sell {label} (verified EMPTY)"
 
     # -- abort partial buy and relist ---------------------------------------------------------
-    def _verify_empty_after_abort(self, slot, before_offer, action_start_ms):
+    def _verify_empty_after_abort(self, slot, before_offer, action_start_ms,
+                                  timeout_s=None):
         holder = {"state": None}
 
         def _pred():
@@ -6410,7 +8506,9 @@ class Supervisor:
             evs = self._events_since(max(0, action_start_ms - 2000))
             return self._collection_confirmed(before_offer, st, evs, action_start_ms)
 
-        if self._wait_bridge(_pred, self._collect_timeout_s):
+        _wait_s = (float(self._collect_timeout_s) if timeout_s is None
+                   else max(0.0, float(timeout_s)))
+        if self._wait_bridge(_pred, _wait_s):
             return True, holder.get("state")
         st = holder.get("state") or self._read_bridge()
         if isinstance(st, dict):
@@ -6611,8 +8709,12 @@ class Supervisor:
         slot_keys = set()
         try:
             lots = self._held_lots() or []
+            if getattr(self, "_held_lots_read_failed", False):
+                self._accounting_incomplete = True
+                return True, 0.0, 0
         except Exception:
-            lots = []
+            self._accounting_incomplete = True
+            return True, 0.0, 0
         from collections import defaultdict as _dd
         by_item = _dd(list)
         for lot in lots:
@@ -6784,6 +8886,8 @@ class Supervisor:
         fresh buys run first and this runs afterwards in remaining slots
         with the normal liquidity gate unchanged."""
         out = []
+        if self._operator_stop_requested():
+            return ["operator control pending - held relist skipped"]
         if not isinstance(state, dict):
             return out
         if offers is None:
@@ -6906,10 +9010,13 @@ class Supervisor:
             if not self._dry_run and not isinstance(state, dict):
                 continue
             # Re-price against the conservative whole-stack basis/quote.
+            # On a failed/stale refresh, never fall back to the earlier
+            # candidate price (could cross a moved bid); skip instead.
             fresh_price = self._fresh_sell_price(
                 item_id, cost_unit=cost, avoid_crossing=True)
-            if fresh_price is not None:
-                sell_price = fresh_price
+            if fresh_price is None:
+                continue
+            sell_price = fresh_price
             if _econ_net(item_id, sell_price) - cost < self._held_margin_floor(cost):
                 continue
             if not self._sell_price_clears_fifo_basis(item_id, sell_price, sell_qty):
@@ -7001,6 +9108,18 @@ class Supervisor:
                 continue
             if stack_qty * floor_price < min_ov:
                 continue
+            # Explicit fresh-bid crossing guard: a protected floor ask is
+            # only eligible with a fresh low print and strictly above it.
+            try:
+                fresh_low = self._fresh_quote(
+                    iid, "low", max_age_s=self._fresh_max_age_s())
+            except PanicHalt:
+                raise
+            except Exception:
+                fresh_low = None
+            if fresh_low is None or int(fresh_low) <= 0 \
+                    or floor_price <= int(fresh_low):
+                continue
             # Lots whose fresh quote already clears the floor belong to
             # the normal _relist_held lane (liquidity-aware), never here.
             try:
@@ -7040,6 +9159,7 @@ class Supervisor:
                 "net": net,
                 "est_profit": float(est_profit),
                 "ref": int(ref),
+                "fresh_low": int(fresh_low),
                 "gap_ratio": float(gap_ratio),
             })
         out.sort(key=lambda c: (
@@ -7059,6 +9179,8 @@ class Supervisor:
         stall/early/tail/rotation cancellation.  Bridge-verified
         placement; dry-run previews only.  PanicHalt propagates."""
         out: list[str] = []
+        if self._operator_stop_requested():
+            return ["operator control pending - held floor ask skipped"]
         mode_low = str(getattr(self, "mode", "awake") or "awake").strip().lower()
         if mode_low in ("sleep", "overnight", "night"):
             return out
@@ -7163,6 +9285,16 @@ class Supervisor:
                 continue
             if sell_qty * floor_price < min_ov:
                 continue
+            try:
+                fresh_low = self._fresh_quote(
+                    item_id, "low", max_age_s=self._fresh_max_age_s())
+            except PanicHalt:
+                raise
+            except Exception:
+                fresh_low = None
+            if fresh_low is None or int(fresh_low) <= 0 \
+                    or floor_price <= int(fresh_low):
+                continue
             real_attempts += 1
             ok_sell, _o = self._place_sell_leg(
                 fresh_empty[0], item_id, name, sell_qty, floor_price,
@@ -7196,6 +9328,10 @@ class Supervisor:
         verification.  Returns (ok, reason)."""
         if getattr(self, "_halt_new_buys", False):
             return False, "risk breaker active"
+        if self._pending_sell_returns():
+            return False, "pending sell-return reconciliation unresolved"
+        if getattr(self, "_accounting_incomplete", False):
+            return False, "accounting/FIFO evidence incomplete"
         if self._dry_run:
             return False, "dry-run"
         if not self._ensure_open():
@@ -7206,6 +9342,13 @@ class Supervisor:
         offer = self._offers(state)[slot]
         if not self._slot_trusted_empty(state, slot, offer):
             return False, "slot not trusted-empty"
+        try:
+            if item_id in self._inventory_stack_item_ids(state) \
+                    or any(_int_or_none(l.get("item_id")) == item_id
+                           for l in self._held_lots()):
+                return False, "owned returned units need resolution before replacement"
+        except Exception:
+            return False, "owned-unit check failed closed"
         coins = self._coins_from_state(state)
         if coins is None:
             return False, "inventory coins unavailable"
@@ -7213,27 +9356,50 @@ class Supervisor:
         if _inv_status[0]:
             return False, self._inventory_reserve_block_msg(_inv_status, slot)
         equity, committed, _ = self._equity_and_committed(state)
+        if getattr(self, "_accounting_incomplete", False):
+            return False, "accounting/FIFO evidence incomplete"
         if equity <= 0:
             equity = float(coins) + committed
+        # Parity with normal buys: respect held-inventory cap/headroom.
+        _cap_paused, _held_basis, _held_stacks = self._held_inventory_cap_status(
+            state, update=False)
+        if getattr(self, "_accounting_incomplete", False):
+            return False, "accounting/FIFO evidence incomplete"
+        if _cap_paused:
+            return False, "held inventory cap paused"
+        _basis_cap = int(getattr(self.cfg, "max_held_inventory_basis_gp", 0) or 0)
+        if _basis_cap > 0:
+            _headroom = max(0.0, float(_basis_cap) - float(_held_basis))
+        else:
+            _headroom = None
         buffer_gp = self._buffer_for(equity)
         qty = min(int(qty_desired), (coins - buffer_gp) // int(price) if price else 0)
+        if _headroom is not None and int(price) > 0:
+            qty = min(qty, int(_headroom) // int(price))
         limit = self._mapping_limit(item_id)
         if limit is not None:
             try:
-                rem = self.ledger.remaining_limit(item_id, limit, account=self.account,
-                                                   include_reservations=True)
-            except TypeError:
-                rem = self.ledger.remaining_limit(item_id, limit)
+                rem = self._remaining_buy_limit(item_id, limit)
+            except Exception:
+                return False, "buy-limit family lookup failed closed"
+            if self._sleep_buy_mode():
+                rem = self._sleep_limit_capacity(rem, limit)
             qty = min(qty, int(rem))
         frac = self._exposure_frac()
         qty = min(qty, int(max(0.0, frac * equity - committed) // int(price)) if price else 0)
+        qty = human_buy_qty(qty)
         if qty <= 0 or qty * int(price) < int(self.cfg.min_order_value_gp):
             return False, "fresh coins/limit/exposure cannot fund replacement at floor"
         _ok_rep, _adj_rep_sell, _why_rep = self._buy_sell_thesis_recheck(
             item_id, int(price), planned_sell)
-        if not _ok_rep:
+        if not _ok_rep or _adj_rep_sell is None:
             return False, f"replacement sell thesis failed: {_why_rep}"
         planned_sell = _adj_rep_sell
+        _rep_margin_u = _econ_net(item_id, int(planned_sell)) - int(price)
+        if int(qty) * int(_rep_margin_u) < int(self._min_cycle_profit()):
+            return False, "replacement cycle profit below floor at adjusted ask"
+        if int(qty) * int(price) < int(self.cfg.min_order_value_gp):
+            return False, "replacement order value below floor"
         self._install_buy_hook()
         ok, _offer, reason = self._place_buy_verified(
             slot, item_id, item_name, qty, int(price),
@@ -7244,12 +9410,16 @@ class Supervisor:
     def _place_buys(self, offers=_UNSET, coins=_UNSET, state=None,
                     max_buy_cost_budget=None) -> list[str]:
         actions: list[str] = []
+        if self._operator_stop_requested():
+            return ["operator control pending - stopping before new buys"]
         # Breaker gate (persisted realized-loss breakers survive restarts).
         halted, reason = self._refresh_breakers(state=state, coins=coins if coins is not _UNSET else _UNSET)
         if halted:
             return [f"new buys halted by breaker: {reason}"]
         if self._halt_new_buys:
             return [f"new buys halted ({self._breaker_reason or 'technical breaker'}) - monitoring only"]
+        if self._pending_sell_returns():
+            return ["new buys halted: pending sell-return reconciliation unresolved"]
         if state is None:
             state = self._read_bridge()
         if offers is _UNSET:
@@ -7346,6 +9516,9 @@ class Supervisor:
             return iid, name, buy, sell, margin, achievable
 
         for slot in empty:
+            if self._operator_stop_requested():
+                actions.append("operator control pending - stopping before next buy slot")
+                return actions
             if self._slot_uncertain(slot):
                 continue
             if _inv_allowance <= 0:
@@ -7366,6 +9539,9 @@ class Supervisor:
                     first_sizing_drop = detail
 
             while not placed_this_slot:
+                if self._operator_stop_requested():
+                    actions.append("operator control pending - stopping before next buy attempt")
+                    return actions
                 chosen = None
                 for cand in candidates:
                     iid, name, buy, sell, margin, achievable = _cand_fields(cand)
@@ -7434,6 +9610,7 @@ class Supervisor:
                     if _remaining_budget is not None and buy > 0 \
                             and qty * buy > _remaining_budget:
                         qty = int(max(0, _remaining_budget) // buy)
+                    qty = human_buy_qty(qty)
                     min_profit = self._min_cycle_profit()
                     if qty <= 0 or qty * buy < int(self.cfg.min_order_value_gp) \
                             or (margin is not None and qty * float(margin) < min_profit):
@@ -7511,26 +9688,42 @@ class Supervisor:
                     sell = adj_sell
                     margin = _econ_net(iid, sell) - buy
                 equity, committed, _fc = self._equity_and_committed(fresh_state, fresh_offers)
+                if getattr(self, "_accounting_incomplete", False):
+                    _drop("accounting", "FIFO/held accounting incomplete")
+                    continue
                 if equity <= 0:
                     equity = float(fresh_coins) + committed
                 buffer_gp = self._buffer_for(equity)
                 qty = min(achievable, (int(fresh_coins) - buffer_gp) // buy)
+                _sleep_buy = self._sleep_buy_mode(horizon)
                 limit = self._mapping_limit(iid, fallback=_int_or_none(getattr(cand, "buy_limit", None)))
                 if limit is not None:
                     try:
-                        rem = self.ledger.remaining_limit(iid, limit, account=self.account,
-                                                           include_reservations=True)
-                    except TypeError:
-                        rem = self.ledger.remaining_limit(iid, limit)
+                        rem = self._remaining_buy_limit(iid, limit)
+                    except Exception:
+                        _drop("limit_family", "buy-limit family lookup failed")
+                        continue
+                    if _sleep_buy:
+                        rem = self._sleep_limit_capacity(rem, limit)
                     qty = min(qty, int(rem))
                 else:
                     rem = _int_or_none(getattr(cand, "remaining_limit", None))
                     if rem is not None:
                         qty = min(qty, rem)
                 frac = self._exposure_frac()
-                qty = min(qty, int(max(0.0, frac * equity - committed) // buy))
+                _exp_avail = max(0.0, frac * equity - committed)
+                if _sleep_buy:
+                    # Spread remaining sleep exposure across the still-empty
+                    # slots so 3 slots get large diversified orders instead
+                    # of one max-size order eating all exposure and leaving
+                    # later slots idle.
+                    _slots_left = max(1, sum(1 for _s in empty if _s >= slot))
+                    _exp_avail = _exp_avail / float(_slots_left)
+                qty = min(qty, int(_exp_avail // buy))
+                _cap_gp = (self._sleep_per_item_cap_gp() if _sleep_buy
+                           else float(getattr(self.cfg, "per_item_cap_gp", 1_000_000) or 1_000_000))
                 per_item_cap = min(float(getattr(self.cfg, "per_item_cap_frac", 0.25) or 0.25) * equity,
-                                   float(getattr(self.cfg, "per_item_cap_gp", 1_000_000) or 1_000_000))
+                                   _cap_gp)
                 qty = min(qty, int(per_item_cap // buy))
                 # Size down to remaining held-inventory basis headroom before
                 # the order-value/profit floors (same cap semantics as
@@ -7538,6 +9731,7 @@ class Supervisor:
                 if _remaining_budget is not None and buy > 0 \
                         and qty * buy > _remaining_budget:
                     qty = int(max(0, _remaining_budget) // buy)
+                qty = human_buy_qty(qty)
                 min_profit = self._min_cycle_profit()
                 if qty <= 0 or qty * buy < int(self.cfg.min_order_value_gp) \
                         or (margin is not None and qty * float(margin) < min_profit):
@@ -7556,16 +9750,34 @@ class Supervisor:
                 ok, _boffer, why = False, None, ""
                 _attempts_here = 0
                 for _try in range(1, same_item_attempt_cap + 1):
+                    if self._operator_stop_requested():
+                        actions.append("operator control pending - stopping before buy Confirm")
+                        return actions
                     if buy_attempts >= global_attempt_cap \
                             or slot_attempts >= per_slot_attempt_cap:
                         break
                     buy_attempts += 1
                     slot_attempts += 1
                     _attempts_here += 1
+                    _rank_live = ((candidates.index(cand) + 1)
+                                  if cand in candidates else None)
+                    _decision_ctx = {
+                        "raw_qty_cap": achievable,
+                        "rounded_qty": qty,
+                        "candidate_count": len(candidates),
+                        "chosen_rank": _rank_live,
+                        "rejected_counts": dict(drop_counts),
+                        "first_sizing_drop": first_sizing_drop or None,
+                        "expected_eta_h": getattr(cand, "cycle_eta_h", None),
+                        "candidate_margin": margin,
+                        "planned_sell": sell,
+                    }
                     _call_kw = _filtered_kwargs(self._place_buy_verified, {
                         "ref_vb": _int_or_none(getattr(cand, "low_vol_h", None)),
                         "ref_vs": _int_or_none(getattr(cand, "high_vol_h", None)),
                         "candidate_context": candidates,
+                        "expected_eta_h": getattr(cand, "cycle_eta_h", None),
+                        "decision_context": _decision_ctx,
                         "apply_skip_cooldown": False})
                     ok, _boffer, why = self._place_buy_verified(
                         slot, iid, name, qty, buy, planned_sell=sell,
@@ -7837,23 +10049,17 @@ class Supervisor:
         limit = self._mapping_limit(iid)
         if limit is not None:
             try:
-                rem = self.ledger.remaining_limit(
-                    iid, limit, account=self.account, include_reservations=True)
-            except TypeError:
-                try:
-                    rem = self.ledger.remaining_limit(iid, limit)
-                except Exception:
-                    rem = None
+                rem = self._remaining_buy_limit(iid, limit)
             except Exception:
-                rem = None
-            if rem is not None:
-                qty = min(qty, int(rem))
+                return 0  # lookup/ledger failure fails closed
+            qty = min(qty, int(rem))
         qty = min(qty, max(1, int(0.25 * min(cand["vb"], cand["vs"]))))
         # Fit remaining held-inventory basis headroom by sizing down, then
         # re-check the same order-value/cycle-profit floors below.
         if remaining_budget is not None and bid > 0 \
                 and qty * bid > int(remaining_budget):
             qty = int(max(0, int(remaining_budget)) // bid)
+        qty = human_buy_qty(qty)
         if qty <= 0 or qty * bid < int(self.cfg.min_order_value_gp):
             return 0
         if qty * cand["margin"] < self._min_cycle_profit():
@@ -7869,6 +10075,8 @@ class Supervisor:
         ``relaxed=True`` is the Wave 2 slot-guarantee fallback (see
         ``_patient_bid_candidates``)."""
         actions: list[str] = []
+        if self._operator_stop_requested():
+            return ["operator control pending - patient bids skipped"]
         if getattr(self, "mode", "awake") == "sleep":
             return actions
         if relaxed:
@@ -7878,6 +10086,8 @@ class Supervisor:
             return actions
         if self._halt_live_input or self._halt_new_buys:
             return actions
+        if self._pending_sell_returns():
+            return ["patient bids halted: pending sell-return reconciliation unresolved"]
         if state is None:
             state = self._read_bridge()
         if not isinstance(state, dict):
@@ -7916,6 +10126,8 @@ class Supervisor:
             equity0, committed0, _fc = self._equity_and_committed(state, offers)
         except Exception:
             equity0, committed0 = float(coins), 0.0
+        if getattr(self, "_accounting_incomplete", False):
+            return ["patient bids halted: accounting/FIFO evidence incomplete"]
         remaining_budget = (None if max_buy_cost_budget is None
                             else int(max(0, max_buy_cost_budget)))
         cash_preview = coins
@@ -7993,6 +10205,8 @@ class Supervisor:
                         or self._is_owner_slow_sell(iid):
                     continue
                 equity, committed, _fc2 = self._equity_and_committed(fresh_state, fresh_offers)
+                if getattr(self, "_accounting_incomplete", False):
+                    break
                 qty = self._patient_qty(cand, int(fresh_coins), equity, committed,
                                         remaining_budget)
                 if qty <= 0:
@@ -8238,6 +10452,8 @@ class Supervisor:
         a multi-unit stack); the exact full stack qty is sold.  The
         per-session cap increments only after a verified placement."""
         actions: list[str] = []
+        if self._operator_stop_requested():
+            return ["operator control pending - leftover cleanup skipped"]
         if getattr(self, "mode", "awake") == "sleep":
             return actions
         if self._halt_live_input or self._halt_new_buys:
@@ -8529,6 +10745,8 @@ class Supervisor:
         release), and never lists more than one legacy sell at a time.
         Dry-run previews only; PanicHalt propagates."""
         out: list[str] = []
+        if self._operator_stop_requested():
+            return ["operator control pending - legacy sell skipped"]
         if getattr(self, "mode", "awake") == "sleep":
             return out
         if getattr(self, "_halt_live_input", False):
@@ -8717,6 +10935,8 @@ class Supervisor:
     def _probe_pass(self, state=None, offers=None, coins=None) -> list[str]:
         """ONE price-improvement probe (awake live only).  Fails safely:
         any non-panic exception becomes a single action line."""
+        if self._operator_stop_requested():
+            return ["operator control pending - probe pass skipped"]
         if getattr(self, "mode", "awake") == "sleep":
             return []
         if not getattr(self.cfg, "probe_enabled", True):
@@ -8937,6 +11157,9 @@ class Supervisor:
         trusted-empty but a real active candidate pool exists.
         Returns (actions, state, offers, coins)."""
         actions: list[str] = []
+        if self._operator_stop_requested():
+            return (["operator control pending - patient preemption skipped"],
+                    state, offers, coins)
         if not (self._auto_cancel_resting_enabled()
                 or bool(getattr(self.cfg, "patient_preempt_enabled", True))):
             # Resting offers are immutable by default; Option A allows
@@ -9177,9 +11400,9 @@ class Supervisor:
                             desired = max(desired, int(avg_low))
             except Exception:
                 pass
-            ceiling = cap_price
-            if fresh_low > listed:
-                ceiling = min(cap_price, fresh_low + 1)
+            # Always respect BOTH the +3% cap and low+1 (never bid above
+            # the fresh low + 1, even when low <= listed).
+            ceiling = min(cap_price, fresh_low + 1)
             target = min(desired, ceiling)
             if target <= listed or target > cap_price:
                 return None, f"step to {target:,} outside +3% cap ({cap_price:,})"
@@ -9445,7 +11668,8 @@ class Supervisor:
                 elif "because" not in msg:
                     msg += self._why(*_outer_why)
             elif not _is_preclick_refusal(msg):
-                self._set_early_backoff(slot, placed_key, now + 300.0)
+                _bo_s = 60.0 if getattr(self.client, "last_abort_no_cancel", False) else 300.0
+                self._set_early_backoff(slot, placed_key, now + _bo_s)
             return [msg]
         # active_buy: pure 0-fill bid strictly below fresh low only.
         done = _int_or_none(o.get("completedQuantity")) or 0
@@ -9601,18 +11825,47 @@ class Supervisor:
             return False, f"STALL slot {slot}: stall relief refused/failed ({r.get('error')})"
         action_start_ms = int(time.time() * 1000)
         before = offer
+        _pending_sell_cost = None
+        if kind == "active_sell":
+            try:
+                _pending_sell_cost = self._sell_offer_cost_unit(offer)
+            except Exception:
+                _pending_sell_cost = None
+            self._record_pending_sell_return(offer, _pending_sell_cost)
         try:
             _abort_res = self._call_client("abort_offer", slot, expected_item_id=item_id,
                                            expected_listed_price=listed, expected_placed_at=placed_at)
         except (RuntimeError, ValueError) as e:
+            if kind == "active_sell":
+                self._clear_pending_sell_return_if_original_active(
+                    slot, _placed_key(placed_at), item_id, preclick=True)
             return False, f"preclick_refused: STALL slot {slot} abort pre-click refusal ({e})"
         if getattr(self.client, "last_abort_preclick_refused", False):
+            if kind == "active_sell":
+                self._clear_pending_sell_return_if_original_active(
+                    slot, _placed_key(placed_at), item_id, preclick=True)
             return False, (f"preclick_refused: STALL slot {slot} abort did not send click "
                            f"(state={getattr(_abort_res, 'value', _abort_res)})")
-        ok_empty, fresh = self._verify_empty_after_abort(slot, before, action_start_ms)
+        _abort_no_cancel = bool(
+            getattr(self.client, "last_abort_no_cancel", False))
+        _clear_note = ""
+        if kind == "active_sell" and _abort_no_cancel:
+            if self._clear_pending_sell_return_if_original_active(
+                    slot, _placed_key(placed_at), item_id, preclick=False):
+                _clear_note = "; original offer still active - pending return intent cleared"
+        if _abort_no_cancel:
+            try:
+                ok_empty, fresh = self._verify_empty_after_abort(
+                    slot, before, action_start_ms, timeout_s=0.0)
+            except TypeError:
+                ok_empty, fresh = self._verify_empty_after_abort(
+                    slot, before, action_start_ms)
+        else:
+            ok_empty, fresh = self._verify_empty_after_abort(slot, before, action_start_ms)
         if not ok_empty:
             self._safe_save_failure(f"stall_abort_unverified_slot_{slot}", f"item={item_id}")
-            return False, f"STALL slot {slot}: explicit cancel NOT verified EMPTY - will retry with backoff"
+            return False, (f"STALL slot {slot}: explicit cancel NOT verified EMPTY"
+                           f"{_clear_note} - will retry with backoff")
         # Cancel verified: a concrete re-quote attempt has executed.
         if kind == "active_buy":
             total_qty = _int_or_none(offer.get("totalQuantity")) or 0
@@ -9628,9 +11881,12 @@ class Supervisor:
             return True, (f"STALL slot {slot}: cancelled stalled buy {name}; replacement "
                           f"not placed ({why}) - refund left in inventory cash")
         if kind == "active_sell":
-            # Items are back in inventory; relist at target with a
-            # verified lot basis only.
-            cost_unit = self._sell_offer_cost_unit(offer)
+            # Items are back in inventory; durably restore held-lot
+            # supervision BEFORE any re-quote attempt (an interrupt in
+            # setup must never leave the returned stack untracked).
+            cost_unit = _pending_sell_cost
+            if cost_unit is None:
+                cost_unit = self._sell_offer_cost_unit(offer)
             uncollected = max(0, (offer.get("totalQuantity") or 0)
                               - (offer.get("completedQuantity") or 0)
                               - (offer.get("collectedQuantity") or 0))
@@ -9640,23 +11896,20 @@ class Supervisor:
                 st2 = self._read_bridge()
                 entry = self._inventory_entry_in(st2 or {}, item_id, name,
                                                  need_qty=uncollected or None) if isinstance(st2, dict) else None
+            if uncollected > 0 and cost_unit is not None:
+                self._finalize_pending_sell_return(
+                    slot, _placed_key(placed_at), item_id, name,
+                    uncollected, cost_unit, state=fresh)
             if cost_unit is None or entry is None:
-                if cost_unit is not None and uncollected > 0:
-                    self._add_held_lot(item_id, name, min(uncollected, int(entry[1])) if entry else uncollected,
-                                       cost_unit, _placed_key(placed_at))
                 return True, f"STALL slot {slot}: cancelled stalled sell {name}; items held (no verified basis/stack)"
             # Full-stack sell rule: re-quote the ENTIRE inventory stack.
             sell_qty = int(entry[1])
             basis_cost = self._stack_sell_basis_cost(item_id, sell_qty, cost_unit)
             if basis_cost is None:
-                self._add_held_lot(item_id, name, min(uncollected, int(entry[1])),
-                                   cost_unit, _placed_key(placed_at)) if uncollected > 0 else None
                 return True, f"STALL slot {slot}: cancelled stalled sell {name}; items held (no known stack basis)"
             if sell_qty <= 0 \
                     or _econ_net(item_id, int(target)) - float(basis_cost) < self._held_margin_floor(basis_cost) \
                     or not self._sell_price_clears_fifo_basis(item_id, int(target), sell_qty):
-                self._add_held_lot(item_id, name, min(uncollected, int(entry[1])),
-                                   cost_unit, _placed_key(placed_at)) if uncollected > 0 else None
                 return True, f"STALL slot {slot}: cancelled stalled sell {name}; relist blocked by margin - held"
             ok_sell, _o = self._place_sell_leg(slot, item_id, name, sell_qty, int(target), int(entry[1]))
             if ok_sell:
@@ -9665,8 +11918,6 @@ class Supervisor:
                     f"stepped sell {listed:,}->{int(target):,}" if listed else "",
                     f"net {_econ_net(item_id, int(target)):,.0f}/u clears held floor {self._held_margin_floor(basis_cost):,} over cost {float(basis_cost):,.0f}",
                     "cancel verified EMPTY before re-quote")
-            self._add_held_lot(item_id, name, min(uncollected, int(entry[1])),
-                               cost_unit, _placed_key(placed_at)) if uncollected > 0 else None
             return True, f"STALL slot {slot}: cancelled stalled sell {name}; re-quote not verified - held"
         return True, f"STALL slot {slot}: cancelled stalled offer (verified EMPTY)"
 
@@ -9707,22 +11958,45 @@ class Supervisor:
                 - (_int_or_none(offer.get("completedQuantity")) or 0)
                 - (_int_or_none(offer.get("collectedQuantity")) or 0))
         action_start_ms = int(time.time() * 1000)
+        if kind == "active_sell":
+            self._record_pending_sell_return(offer, cost_before)
         self._safe_record_debug(f"pre_stall_cancel_collect_slot_{slot}",
                                 {"slot": slot, "itemId": item_id, "kind": kind})
         try:
             abort_res = self._call_client("abort_offer", slot, expected_item_id=item_id,
                                           expected_listed_price=listed, expected_placed_at=placed_at)
         except (RuntimeError, ValueError) as e:
+            if kind == "active_sell":
+                self._clear_pending_sell_return_if_original_active(
+                    slot, placed_key, item_id, preclick=True)
             return False, f"preclick_refused: STALL slot {slot} abort pre-click refusal ({e})"
         if getattr(self.client, "last_abort_preclick_refused", False):
+            if kind == "active_sell":
+                self._clear_pending_sell_return_if_original_active(
+                    slot, placed_key, item_id, preclick=True)
             return False, (f"preclick_refused: STALL slot {slot} abort did not send click "
                            f"(state={getattr(abort_res, 'value', abort_res)})")
-        ok_empty, fresh = self._verify_empty_after_abort(slot, offer, action_start_ms)
+        _abort_no_cancel = bool(
+            getattr(self.client, "last_abort_no_cancel", False))
+        _clear_note = ""
+        if kind == "active_sell" and _abort_no_cancel:
+            if self._clear_pending_sell_return_if_original_active(
+                    slot, placed_key, item_id, preclick=False):
+                _clear_note = "; original offer still active - pending return intent cleared"
+        if _abort_no_cancel:
+            try:
+                ok_empty, fresh = self._verify_empty_after_abort(
+                    slot, offer, action_start_ms, timeout_s=0.0)
+            except TypeError:
+                ok_empty, fresh = self._verify_empty_after_abort(
+                    slot, offer, action_start_ms)
+        else:
+            ok_empty, fresh = self._verify_empty_after_abort(slot, offer, action_start_ms)
         if not ok_empty:
             self._safe_save_failure(f"stall_cancel_unverified_slot_{slot}",
                                     f"item={item_id}")
             return False, (f"STALL slot {slot}: invalid-thesis cancel of {name} NOT "
-                           "verified EMPTY/collected - will retry with backoff")
+                           f"verified EMPTY/collected{_clear_note} - will retry with backoff")
         # Verified EMPTY + collected.  Sync events so ledger fills are
         # current before attribution, then close the slot plan via
         # the same board reconcile the collectors use (the fast
@@ -9786,10 +12060,10 @@ class Supervisor:
                 entry = self._inventory_entry_in(st2, item_id, name,
                                                  need_qty=uncollected or None)
         sell_held = min(uncollected, int(entry[1])) if entry is not None else uncollected
-        delta = max(0, int(sell_held or 0) - int(existing_lot_qty or 0))
-        if delta > 0 and cost_before is not None and item_id is not None:
-            self._add_held_lot(item_id, name, delta, float(cost_before), placed_key)
-            held_qty = delta
+        if sell_held > 0 and cost_before is not None and item_id is not None:
+            held_qty = self._finalize_pending_sell_return(
+                slot, placed_key, item_id, name, sell_held,
+                float(cost_before), state=fresh)
         if item_id is not None:
             self._set_item_cooldown(item_id, 0.5)
         held_note = (f"; {held_qty}x {name} returned to inventory as held lot "
@@ -9855,6 +12129,8 @@ class Supervisor:
         fresh-Bridge identity re-verification immediately before any
         click (a tail that sold out / changed is never cancelled)."""
         out = []
+        if self._operator_stop_requested():
+            return ["operator control pending - sell tail release skipped"]
         if not self._auto_cancel_resting_enabled():
             # Resting offers are immutable by default: no tail release.
             return out
@@ -10037,6 +12313,8 @@ class Supervisor:
         credited to the persisted reprice budget; unpriceable or
         exhausted offers enter the bounded terminal/cooldown policy."""
         out = []
+        if self._operator_stop_requested():
+            return ["operator control pending - stall review skipped"]
         if not self._auto_cancel_resting_enabled():
             # Resting offers are immutable by default (operator policy,
             # 2026-12-26): leave every active BUYING/SELLING offer
@@ -10050,6 +12328,9 @@ class Supervisor:
         budget_cap = int(getattr(self.cfg, "max_reprice_per_offer", self.max_stall_steps)
                          or self.max_stall_steps)
         for o in offers or []:
+            if self._operator_stop_requested():
+                out.append("operator control pending - stall review stopped")
+                break
             try:
                 kind = self._offer_kind(o)
                 if kind not in ("active_buy", "active_sell"):
@@ -10445,7 +12726,8 @@ class Supervisor:
                                 pass
                     elif not _is_preclick_refusal(msg2):
                         try:
-                            self.ledger.kv_set(self._stall_backoff_key(slot, placed_key), now + 300.0)
+                            _bo_s = 60.0 if getattr(self.client, "last_abort_no_cancel", False) else 300.0
+                            self.ledger.kv_set(self._stall_backoff_key(slot, placed_key), now + _bo_s)
                         except Exception:
                             pass
                     continue
@@ -10540,7 +12822,8 @@ class Supervisor:
                         pass
                 elif not _is_preclick_refusal(msg):
                     try:
-                        self.ledger.kv_set(self._stall_backoff_key(slot, placed_key), now + 300.0)
+                        _bo_s = 60.0 if getattr(self.client, "last_abort_no_cancel", False) else 300.0
+                        self.ledger.kv_set(self._stall_backoff_key(slot, placed_key), now + _bo_s)
                     except Exception:
                         pass
             except KeyboardInterrupt:
@@ -10762,6 +13045,11 @@ class Supervisor:
         # Apply a live-console ACTIVE/AFK mode switch at this safe
         # boundary before sleep prep/ranking (never touches resting offers).
         self._sync_operator_mode()
+        # Apply the unattended wall-clock daily schedule at this safe
+        # boundary (may request SLEEP prep, auto-wake, or switch modes).
+        self._schedule_tick()
+        if self._client_recovery_enabled() and not self._client_window_present():
+            self._client_recovery_tick()
         self._afk_next_check_ts = None
         sleep_prep = self._maybe_begin_sleep_prep()
         # Cycle-scoped GE-unavailable memo (see _ensure_open): the
@@ -10799,6 +13087,8 @@ class Supervisor:
         # Pause check before ANY action (also covers direct callers):
         # wait until resumed, then proceed with a fresh cycle.
         self._wait_while_paused()
+        if self._operator_stop_requested():
+            return ["operator control pending - cycle actions deferred"]
         actions: list[str] = []
         try:
             self._dash_cycle_count = int(getattr(self, "_dash_cycle_count", 0) or 0) + 1
@@ -10855,9 +13145,14 @@ class Supervisor:
                         self._log_msg(msg)
                         self._audit_event("logged_out_relogin_halted")
                         return [msg]
-                    # Humanized away delay (<=120s): don't snap back in
-                    # the same cycle immediately after an idle logout.
-                    _ready, _wait_s, _newly = self._logout_relogin_gate()
+                    # AFK mode: the offer-update timer has now expired
+                    # (cycle is running after the AFK wait), so relogin
+                    # immediately without an extra away delay. Other
+                    # modes keep the humanized away delay (<=120s).
+                    if getattr(self, "mode", MODE_ACTIVE) == MODE_AFK:
+                        _ready, _wait_s, _newly = (True, 0.0, False)
+                    else:
+                        _ready, _wait_s, _newly = self._logout_relogin_gate()
                     if not _ready:
                         if _newly:
                             msg = (f"GE Bridge logged out - relogin scheduled "
@@ -10884,6 +13179,17 @@ class Supervisor:
                     else:
                         return actions
                 if not handled:
+                    _rec = self._client_recovery_login_step(state, errs)
+                    if _rec is not None:
+                        _fresh_state, _rec_actions = _rec
+                        actions.extend(_rec_actions)
+                        if _fresh_state is not None:
+                            state, errs = _fresh_state, []
+                            force_login_transition = True
+                            handled = True
+                        else:
+                            return actions
+                if not handled:
                     msg = f"GE Bridge untrusted ({'; '.join(errs)}) - skipping cycle actions"
                     self._log_msg(msg)
                     self._audit_event("cycle_untrusted", errors=errs)
@@ -10892,8 +13198,26 @@ class Supervisor:
                     # an untrusted/dead Bridge must not wipe the
                     # technical-failure streak and mask itself.
                     return [msg]
+            if float(getattr(self, "_post_client_recovery_until", 0.0)
+                     or 0.0) > 0.0:
+                self._post_client_recovery_until = 0.0
+                try:
+                    self._log_msg(
+                        "CLIENT: fresh trusted Bridge state restored after reopen")
+                    self._audit_event("client_recovery_trust_restored")
+                except Exception:
+                    pass
             offers = self._offers(state)
             self._refresh_uncertain_markers(state, offers)
+            try:
+                for _line in self._reconcile_pending_sell_returns(state):
+                    actions.append(_line)
+                    self._log_msg(_line)
+                for _line in self._reconcile_missing_held_lots(state):
+                    actions.append(_line)
+                    self._log_msg(_line)
+            except Exception as _reconcile_exc:
+                self._log_msg(f"held-lot reconciliation skipped: {_reconcile_exc!r}")
             coins = self._coins_from_state(state)
             coins_txt = f"{coins:,}" if isinstance(coins, int) else "unavailable"
             self._dash_update(state=state, offers=offers, coins=coins,
@@ -10976,6 +13300,9 @@ class Supervisor:
             read_only = self._halt_live_input
             if read_only:
                 actions.append("live input halted by technical breaker - read-only monitoring")
+            if self._operator_stop_requested():
+                actions.append("operator control pending - cycle actions deferred")
+                return actions
             offers = self._offers(state)
             # (b) Completions / cancelled collections.
             pending = [o for o in offers if self._offer_kind(o) in
@@ -10989,7 +13316,26 @@ class Supervisor:
                 if not self._ensure_open():
                     actions.append("GE not open (PIN/session?) - completions deferred")
                 else:
+                    _main_handled: set[int] = set()
+                    _completed_now = [
+                        o for o in pending
+                        if self._offer_kind(o) in ("completed_buy", "completed_sell")]
+                    if _completed_now:
+                        _m_actions, _main_handled, _m_fresh = \
+                            self._collect_completed_via_main(
+                                _completed_now, pre_state=state)
+                        if _m_actions:
+                            actions += _m_actions
+                        if _main_handled and isinstance(_m_fresh, dict):
+                            state = _m_fresh
+                            offers = self._offers(state)
+                            coins = self._coins_from_state(state)
                     for o in pending:
+                        if o.get("slot") in _main_handled:
+                            continue
+                        if self._operator_stop_requested():
+                            actions.append("operator control pending - remaining collections deferred")
+                            break
                         kind = self._offer_kind(o)
                         if kind == "completed_buy":
                             actions.append(self._collect_completed_buy_and_sell(o))
@@ -11013,6 +13359,9 @@ class Supervisor:
                 state = st2
                 offers = self._offers(state)
                 coins = self._coins_from_state(state)
+            if self._operator_stop_requested():
+                actions.append("operator control pending - cycle actions deferred")
+                return actions
             # (d) Stall / thesis review on the fresh board.
             if not read_only:
                 actions += self._stall_actions(offers)
@@ -11026,6 +13375,9 @@ class Supervisor:
             # the stall-review gate above): freed slots feed
             # _place_buys in this same cycle, so re-read the trusted
             # board after any executed tail release.
+            if self._operator_stop_requested():
+                actions.append("operator control pending - cycle actions deferred")
+                return actions
             if not read_only and self._auto_cancel_resting_enabled():
                 # Soft stack-clear tendency: while inventory stacks are
                 # over the soft cap, do not cancel low-value sell tails
@@ -11047,6 +13399,9 @@ class Supervisor:
             # one passive recoup relist before opening new sleep risk,
             # on the freshly re-read board; then mirror _relist_held and
             # re-read trusted Bridge state if it acted.
+            if self._operator_stop_requested():
+                actions.append("operator control pending - cycle actions deferred")
+                return actions
             if self.mode == "sleep" and not read_only:
                 _recoup = self._ensure_owner_slow_sell_sleep(state, offers)
                 if _recoup:
@@ -11063,6 +13418,9 @@ class Supervisor:
             # trusted-empty slot is available.  At most one legacy sell
             # active; held-loser relists and fresh buys then use the
             # remaining slots.  Awake/AFK only; dry-run previews.
+            if self._operator_stop_requested():
+                actions.append("operator control pending - cycle actions deferred")
+                return actions
             if self.mode != "sleep" and not read_only:
                 _legacy_pre = self._place_legacy_member_sells(state, offers)
                 if _legacy_pre:
@@ -11083,6 +13441,9 @@ class Supervisor:
             # acted (and not dry-run) so _place_buys below can only
             # target slots still empty on the fresh board.  Sleep
             # keeps the historical buys-first order below unchanged.
+            if self._operator_stop_requested():
+                actions.append("operator control pending - cycle actions deferred")
+                return actions
             if self.mode != "sleep" and not read_only:
                 _held_pre = self._relist_held(state, offers)
                 if _held_pre:
@@ -11102,6 +13463,9 @@ class Supervisor:
             # beats its remaining expected margin.  This is the only path
             # that frees an occupied slot during prep; awake cycles and
             # normal sleep cycles never run it.  Never on breakers/read-only.
+            if self._operator_stop_requested():
+                actions.append("operator control pending - cycle actions deferred")
+                return actions
             if (self.mode == "sleep"
                     and getattr(self, "_sleep_prep_active", False)
                     and not read_only and not block_buys and not halted
@@ -11176,6 +13540,9 @@ class Supervisor:
             # slots still trusted-empty AFTER fresh buys ran -- all
             # _relist_held gates (breakeven floor, liquidity, skips,
             # tail release, Bridge-verified) still apply per lot.
+            if self._operator_stop_requested():
+                actions.append("operator control pending - post-buy passes deferred")
+                return actions
             if self.mode == "sleep":
                 st4, _e = self._reread_trusted("buy placement")
                 if st4 is None:
@@ -11222,6 +13589,9 @@ class Supervisor:
             # dry-run, halted/blocked/read-only cycles never probe or
             # place patient bids.  Probe/patient failures are single
             # action lines (PanicHalt still propagates).
+            if self._operator_stop_requested():
+                actions.append("operator control pending - leftover-slot passes deferred")
+                return actions
             if self.mode != "sleep" and not read_only and not halted \
                     and not block_buys and not self._halt_new_buys \
                     and not self._dry_run:
@@ -11233,6 +13603,9 @@ class Supervisor:
                     _probe_actions = [f"probe pass failed safely ({_pe}) - cycle continues"]
                 if _probe_actions:
                     actions += _probe_actions
+                    if self._operator_stop_requested():
+                        actions.append("operator control pending - remaining passes deferred")
+                        return actions
                     st5, _e5 = self._reread_trusted("probe pass")
                     if st5 is None:
                         return actions  # untrusted: keep tech-failure streak
@@ -11379,11 +13752,30 @@ class Supervisor:
                              })
             except Exception:
                 pass
+            _log_hist = getattr(self, "_last_action_log_at", None)
+            if not isinstance(_log_hist, dict):
+                _log_hist = {}
+                self._last_action_log_at = _log_hist
+            _log_now = time.time()
+            _quiet_tokens = (
+                "no candidate clears", "still empty -",
+                "stall slot", "owner slow-sell:",
+            )
             for a in actions:
                 # Log-output path only: _with_because guarantees every
                 # visible action line carries exactly one rationale.
                 # The returned `actions` list itself is unmodified.
-                self._log_msg(f"  -> {self._with_because(a)}")
+                _line = f"  -> {self._with_because(a)}"
+                _low = _line.lower()
+                if any(_tok in _low for _tok in _quiet_tokens):
+                    _prev = _log_hist.get(_line)
+                    if _prev is not None and (_log_now - float(_prev)) < 60.0:
+                        continue
+                    _log_hist[_line] = _log_now
+                self._log_msg(_line)
+            if len(_log_hist) > 400:
+                for _k in sorted(_log_hist, key=_log_hist.get)[:200]:
+                    _log_hist.pop(_k, None)
             self._on_cycle_success()
             return actions
         finally:
@@ -11399,7 +13791,33 @@ class Supervisor:
         self._ensure_logging()
         n = 0
         max_tech = int(getattr(self.cfg, "max_consecutive_tech_failures", 3) or 3)
+        # Apply the daily schedule at startup (AFK/ACTIVE mode selection,
+        # or request SLEEP prep when launched inside the SLEEP window).
+        try:
+            self._schedule_tick(startup=True)
+        except PanicHalt:
+            raise
+        except Exception:
+            pass
         self._audit_event("run_start", iterations=iterations, mode=self.mode)
+        # On an unattended restart after a RuneLite reopen/update the old
+        # Bridge state can still say loggedIn=True with an old timestamp;
+        # allow the bounded recovery login/GE navigation (vision-verified,
+        # no trading until a fresh trusted Bridge state is observed).
+        if self._client_recovery_enabled():
+            try:
+                _st0 = self._read_bridge()
+                if isinstance(_st0, dict):
+                    _e0 = self._trust_errors(_st0)
+                    if _e0 and any("stale bridge state" in str(e)
+                                   for e in _e0) \
+                            and self._client_window_present():
+                        self._post_client_recovery_until = time.time() + 900.0
+                        self._audit_event("client_recovery_startup_stale_bridge")
+            except PanicHalt:
+                raise
+            except Exception:
+                pass
         if not self._dry_run:
             try:
                 _st = self._read_bridge()
@@ -11408,6 +13826,10 @@ class Supervisor:
                     self._log_msg(
                         f"held lot reconciled: {_lot.get('qty')}x {_lot.get('item_name')} "
                         f"@cost {_lot.get('cost_unit')} (kv qty raised to ledger-attributable)")
+                for _line in self._reconcile_pending_sell_returns(_st):
+                    self._log_msg(_line)
+                for _line in self._reconcile_missing_held_lots(_st):
+                    self._log_msg(_line)
             except Exception as _e:
                 self._log_msg(f"held-lot reconciliation skipped: {_e!r}")
         try:
@@ -11417,6 +13839,18 @@ class Supervisor:
                 # (cycle() also checks; this wakes the post-sleep path
                 # immediately without starting any UI flow).
                 self._wait_while_paused()
+                try:
+                    self._schedule_tick()
+                except PanicHalt:
+                    raise
+                except Exception:
+                    pass
+                try:
+                    self._client_recovery_tick()
+                except PanicHalt:
+                    raise
+                except Exception:
+                    pass
                 try:
                     _cycle_actions = self.cycle()
                 except KeyboardInterrupt:
@@ -11477,9 +13911,15 @@ class Supervisor:
                 if iterations is None or n < iterations:
                     if (getattr(self, "mode", MODE_ACTIVE) == MODE_AFK
                             and not getattr(self, "_poll_explicit", False)):
-                        # AFK mode: one sparse 30-60m check interval
-                        # (wakes early on pause/sleep/mode controls).
-                        self._afk_sleep_until_next_check()
+                        # After an unattended client reopen, poll shortly
+                        # until Bridge is trusted/logged in/GE loaded again
+                        # instead of jumping straight into a 30-60m AFK wait.
+                        if self._post_client_recovery_pending():
+                            self._interruptible_sleep(3.0)
+                        else:
+                            # AFK mode: one sparse 30-60m check interval
+                            # (wakes early on pause/sleep/mode controls).
+                            self._afk_sleep_until_next_check()
                     elif (hasattr(self, "_poll_explicit")
                             and not getattr(self, "_poll_explicit", False)
                             and self._cycle_made_progress(_cycle_actions)):

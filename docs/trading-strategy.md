@@ -23,9 +23,9 @@ this section wins:
   economics choose the basket. `CORE_UNIVERSE_IDS` remains only for
   legacy/analytics comparison.
 - **Margin floor:** `min_margin_gp=2` (was 10) so the required net-per-unit
-  margin is `max(2, ceil(pct * B))`; awake `pct=2.5%`, sleep `5%`. Cheap
-  29/31 tax-free flips (2 gp = 6.9%) pass; expensive items keep the 2.5%
-  floor.
+  margin is `max(2, ceil(pct * B))`; awake `pct=2.0%` (experiment override,
+  §36), sleep `5%`. Cheap 29/31 tax-free flips (2 gp = 6.9%) pass; expensive
+  items keep the 2.0% awake floor.
 - **Quote:** prefer queue priority `B=L+1`, `S=norm(H-1)` when the net
   margin clears the floor; otherwise fall back through
   `(L, norm(H-1))` -> `(L+1, norm(H))` -> `(L, norm(H))` (join bid/ask).
@@ -53,8 +53,9 @@ this section wins:
   after-tax basis. Fresh fills try to preserve the entry policy margin
   (joining the ask when undercutting would lose it), then fall back to
   the 1 gp cushion rather than holding for the old spread.
-- **Unchanged safety:** bank untouched/no GE-main Collect,
-  inventory-cash-only buy Confirm gate, slots 0-2, `f2p_only=True`,
+- **Unchanged safety:** bank untouched (GE-main Collect only for fully
+  completed offers, verified to inventory; cancelled offers use offer-view
+  boxes - §38), inventory-cash-only buy Confirm gate, slots 0-2, `f2p_only=True`,
   account pinning/Bridge trust, F9 panic latch, no selling at/below
   after-tax cost, per-item/exposure/cash-buffer caps, placement freshness
   and spike/knife/realism guards, and bounded reprice budgets.
@@ -75,8 +76,9 @@ Where earlier sections disagree, this section wins:
 - **Tiny orders blocked:** `min_order_value_gp = 100,000` and
   `min_profit_per_slot_hour_gp = 2,000.0` (awake). `min_cycle_profit_awake`
   stays 2,000 gp, `min_e_roi_h = 0.008`, awake margin floor stays 2.5% /
-  `min_margin_gp=2`; all volume/freshness/spike/knife/realism/exposure/
-  cash/limit gates are unchanged.
+  `min_margin_gp=2` (awake margin floor later lowered to 2.0% by §36;
+  `min_margin_gp=2` and all other gates unchanged); all volume/freshness/
+  spike/knife/realism/exposure/cash/limit gates are unchanged.
 - **Sub-5k held leftovers parked:** `held_relist_min_order_value_gp =
   5,000`; `held_tail_small_min_order_gp = 0` keeps the post-buy idle pass
   able to relist a small lot only if slots are still empty after fresh
@@ -90,8 +92,9 @@ Where earlier sections disagree, this section wins:
   0.65` after the cancel response/view-open and before the first
   collection-box click; `OFFER_BOX_GAP_S = 0.65` minimum between item-box
   and coin-box clicks (even if the Bridge poll early-exits). Each settle
-  is followed by a fresh `_observed_state()` GE_OFFER check; no new click
-  paths or coordinates, no GE-main Collect, no bank access.
+  is followed by a fresh `_observed_state()` GE_OFFER check; no new
+  offer-view click paths or coordinates, no bank access. GE-main Collect
+  is a separate one-click path limited to fully completed offers (§38).
 
 - **Early off-market buy churn guard (2026-12-27, reviewer GO):** the
   awake early cancel (`_early_offmarket_review` active_buy, flat >=
@@ -163,8 +166,9 @@ floor-clearing price was inside the recent market high):
   Bank is off-limits: buy offers reserve coins from inventory first, then
   bank, so every buy Confirm must pass the dynamic fresh-Bridge-cash gate in
   §8.1 (refuses `coins=None`; loaded inventory with zero coins is `0`).
-  Collections always go through the **offer view** boxes to inventory, never
-  the GE-main Collect button, and only while still on `GE_OFFER` (§8.8).
+  Cancelled/partial collections go through the **offer view** boxes to
+  inventory while still on `GE_OFFER`; fully completed BOUGHT/SOLD offers
+  use the verified GE-main Collect one-click path (§8.8, §38).
 - Legacy inventory (sell-only, never buy members items):
 
   | Item | Qty | Limit | Latest high / low | 1h vol (high/low) | Tax note |
@@ -396,8 +400,8 @@ skip for shorter sessions.
 ## 3. Pricing rules
 
 Given fresh `L`, `H` and required net margin
-`m_req(B) = max(2, ceil(pct * B))` (`min_margin_gp = 2`; `pct = 2.5%`
-awake (`min_margin_pct_awake`), `5%` sleep), with
+`m_req(B) = max(2, ceil(pct * B))` (`min_margin_gp = 2`; `pct = 2.0%`
+awake (`min_margin_pct_awake`, §36), `5%` sleep), with
 `S_aggr = norm(H - 1)` and `S_join = norm(H)`:
 
 ```text
@@ -515,8 +519,9 @@ else REJECT
   tail floor `min(min_order_value_gp, held_relist_min_order_value_gp)`
   (100,000/5,000 defaults since 2026-12-27 -> 5,000; disabled when
   held_relist_min_order_value_gp is 0) is cancel+collected (verified
-  EMPTY, pending coins via offer-view boxes only — never the GE-main
-  Collect button) to free the slot for `_place_buys` in the same cycle.
+  EMPTY, cancelled-tail refunds via offer-view boxes only; GE-main
+  Collect is only for fully completed offers) to free the slot for
+  `_place_buys` in the same cycle.
   The unsold units return to inventory as a tracked held lot at exact
   cost basis and are never sold below basis; tails below the held-relist
   floor (5,000 gp default, see §8.2/§0.2) never bounce straight back
@@ -541,7 +546,7 @@ else REJECT
 Capital caps (all relative to `I`, re-measured each session/collection):
 
 ```text
-per_item_cap = min(0.25 * I, 1_000_000)
+per_item_cap = min(0.25 * I, 1_000_000)   # awake/AFK; sleep uses 4_000_000
 exposure_cap = 0.50 * I   # awake committed capital; sleep uses 0.40 * I
 ```
 
@@ -549,16 +554,19 @@ Order quantity:
 
 ```text
 Q_cash  = floor(min(per_item_cap, remaining_total_exposure) / B)
-Q_limit = R                                   # None => +inf (flow/cash caps bind)
+Q_limit = R                                   # +inf when limit unknown
+# Sleep (2026-12-30, §37): one unattended order may draw on 3 x 4h limit windows:
+# Q_limit_sleep = remaining_now + (sleep_buy_limit_windows - 1) * limit
 # Awake: whole order should complete in ~1h per leg (fill_horizon_awake_h = 1.0)
 Q_vol_awake = floor(min(1.0h * share_b * Vb, 1.0h * share_s * Vs,
                         0.25 * min(Vb, Vs)))
-# Sleep: buy leg only, sized for <= 4h expected fill and <= 8h hard ETA
+# Sleep: buy leg only, sized for <= 4h legacy expected fill; seasonal window
+# flows (q25 * share) and 12h hard ETA apply when 7d history is available.
 Q_vol_sleep = floor(min(4h * share_b * Vb, 0.50 * min(Vb, Vs)))
 Q = min(Q_cash, Q_limit, Q_vol, stage_cap)
 
 # Sleep only
-T_b = Q / max(1, share_b * Vb); require T_b <= 8h
+T_b = Q / max(1, share_b * Vb); require T_b <= 12h
 ```
 
 - **Volume-share caps**: never order > 25% (awake) or > 50% (sleep) of one hour's
@@ -662,11 +670,16 @@ Fill slots in priority order until 3 slots or exposure caps bind:
    `setup_sell_offer(..., confirm=True)` without waiting. Persist slot plan
    (`slot, item_id, side, qty, price, placed_at, ref_L, ref_H, mode=sleep`).
 4. **Exposure limit**: total committed (open buy offers + basis of held items) ≤
-   **0.40 × I**; per-item cap `min(0.25*I, 1M)`; leave ≥60% of `I` liquid. Before
-   each Confirm, `price*qty ≤ liquid_coins − max(100_000, 0.05*I)`.
+   **0.40 × I**; sleep per-item cap `min(0.25*I, sleep_per_item_cap_gp=4M)`; leave
+   ≥60% of `I` liquid. Before each Confirm, `price*qty ≤ liquid_coins −
+   max(100_000, 0.05*I)`. A single sleep buy may exceed the current 4h remaining
+   limit by drawing on up to `sleep_buy_limit_windows=3` windows (12h), because
+   the order rests unattended; awake/AFK remain single-window.
 5. What not to leave overnight: any offer with stale prints (>6h), margin below 5%,
-   expected fill >8h, or any buy in a falling-knife item. Prefer 2–3 smaller,
-   diversified sleep buys over one max-size position.
+   expected fill >12h, or any buy in a falling-knife item. With only three F2P
+   slots and a 12h absence, size orders for the unattended window (sleep queue
+   share 0.25, multi-window limit capacity) while keeping 2–3 diversified sleep
+   buys.
 
 **Overnight:** offers fill passively; bought items wait in the offer view and are
 collected to inventory on wake (one inventory cell per item type for stackables /
@@ -702,7 +715,9 @@ several days logged out ([GE page](https://oldschool.runescape.wiki/w/Grand_Exch
    - **Unfilled/stale** (age > 2h with thesis invalid, or prints moved ≥2%
      against us and thesis invalid): explicit abort, collect refund/items,
      and re-enter the awake queue. A still-valid resting offer is left working.
-   - Never use the GE-main Collect button (it banks items); always offer-view boxes.
+   - Fully completed offers may use the verified GE-main Collect button
+     (§38) with inventory headroom; cancelled/partial aborts use offer-view
+     boxes only.
 3. Re-rank with awake thresholds and run the awake session below.
 
 ## 7. Awake playbook (~30-min supervised bursts)
@@ -772,8 +787,8 @@ actions do read-only screen captures for polling and leave the cursor alone.
    awake / ≤40% `I` sleep; fresh buy-limit remaining (§8.6) including open
    reservations. After Confirm, Bridge verification of the exact
    item/side/price/qty is required before reporting placement (§8.8). Never
-   withdraw from/deposit to bank; never click GE-main Collect; only
-   offer-view collections. If coins risk being pulled from bank, abort the
+   withdraw from/deposit to bank; GE-main Collect only for fully completed
+   offers (§38), otherwise offer-view collections. If coins risk being pulled from bank, abort the
    setup (Back) and re-check. **Bank interlock (2026-12-25):** navigation
    must never auto-PIN a bank pad (`State.BANK_PIN` via `ge_pin_bank` is
    refused/Escape-dismissed, PIN never typed; `enter_pin` re-checks the
@@ -1090,7 +1105,7 @@ placement_max_age_h = 0.25      # awake: both sides <=15min for new offers (2026
 placement_max_age_sleep_h = 6.0 # sleep: both sides <=6h (unchanged)
 entry_five_min_sell_guard = True; entry_five_min_max_age_s = 900  # awake 5m-capped S
 min_profit_per_slot_hour_gp = 2_000.0       # awake absolute E_gph floor (restored 2026-12-27, §0.2)
-min_e_roi_h = 0.008                         # awake E_roi_h floor (2.5% margin unchanged)
+min_e_roi_h = 0.008                         # awake E_roi_h floor (2.0% awake margin per §36)
 min_e_roi_h_sleep = 0.0025                  # sleep E_roi_h floor (unchanged)
 min_profit_per_slot_hour_sleep_gp = 1_000   # sleep E_gph floor (unchanged)
 entry_five_low_flow_guard = True            # awake VW3 low-flow entry guard (2026-12-24)
@@ -1105,7 +1120,7 @@ min_side_volume_awake = 100     # sleep: 250
 thin_spread_pct = 20
 thin_spread_volume_awake = 2000 # sleep: 5000
 print_spike_pct = 25            # vs /1h avg; drift_down_pct = 3
-min_margin_gp = 2                 # floor: max(2, ceil(pct*B)), pct awake 2.5 / sleep 5.0
+min_margin_gp = 2                 # floor: max(2, ceil(pct*B)), pct awake 2.0 / sleep 5.0
 min_order_value_gp = 100_000      # 2026-12-27 fresh-entry floor (§0.2; was 0)
 held_min_profit_buffer_gp = 1     # held lots: net >= cost + max(1, ceil(0.5% cost))
 held_relist_min_order_value_gp = 5_000  # sub-5k held/tail leftovers parked (2026-12-27)
@@ -1113,16 +1128,18 @@ held_tail_small_min_order_gp = 0    # post-buy idle-pass floor (0 = relist only 
 core_universe_enabled = False      # full F2P scan; curated core list is legacy/analytics only
 auto_cancel_resting_offers = True  # bounded stale/off-market turnover rotation (False = immutable)
 patient_bid_enabled = False; patient_bid_relaxed_enabled = False; patient_sell_enabled = False
-min_margin_pct_awake = 2.5
+min_margin_pct_awake = 2.0
 min_margin_pct_sleep = 5.0
 max_drop_vs_recent_avg_h_pct = 0.0   # falling-high guard vs bucket avg_high; 0=disabled (measured unclean 2026-12-24)
 max_item_price = 2_000_000        # unit-price filter only; NOT the per-order cap below
 per_item_cap_frac = 0.25; per_item_cap_gp = 1_000_000
+sleep_per_item_cap_gp = 4_000_000; sleep_buy_limit_windows = 3
 exposure_frac_awake = 0.50; exposure_frac_sleep = 0.40
 min_cash_buffer_gp = 100_000; cash_buffer_frac = 0.05
-share_join = 0.10; share_penny_awake = 0.25; share_penny_sleep = 0.15
+share_join = 0.10; share_penny_awake = 0.25; share_penny_sleep = 0.25
+sleep_queue_share = 0.25
 overhead_h = 0.08
-fill_horizon_awake_h = 1.0; fill_horizon_sleep_h = 4.0; sleep_max_eta_h = 8.0
+fill_horizon_awake_h = 1.0; fill_horizon_sleep_h = 4.0; sleep_max_eta_h = 12.0
 max_buy_eta_awake_h = 4.0; max_sell_eta_awake_h = 4.0
 min_cycle_profit_awake = 2_000; min_cycle_profit_sleep = 10_000
 babysit_budget_s = 600; stall_reprice_s = 600
@@ -1532,6 +1549,9 @@ Only 3 F2P slots exist, so a slot is a scarce asset, not a scratch pad:
     on BOTH windows; buy/sell ETAs use the seasonal mean hourly flows;
     the same min-side/min-total liquidity floors are enforced on the
     seasonal means in addition to the existing current-bucket floors.
+    (2026-12-30 §37: sleep queue share is 0.25 for both join/penny, sleep
+    per-item cap is 4M, sleep buy capacity may span 3 x 4h limit windows,
+    and buy ETA hard cap is 12h.)
     A spike guard rejects a sleep candidate when the current `/1h`
     bucket volume on either side exceeds
     `sleep_spike_max_bucket_mult` (default 5x) the seasonal hourly mean
@@ -1549,23 +1569,25 @@ Only 3 F2P slots exist, so a slot is a scarce asset, not a scratch pad:
     `sleep_spike_max_bucket_mult=5.0`, window hour fields
     (`sleep_buy_window_utc_start_h=7`, `_end_h=16`,
     `sleep_sell_window_utc_start_h=16`, `_end_h=6`).
-  - **Explicit sleep-prep slot rotation.** When sleep prep runs with all
-    three usable slots occupied and `_place_buys` would have no trusted-
-    empty slot, `_sleep_prep_rotate_slots` may rotate at most
-    `sleep_prep_max_rotations` (default 1) eligible resting SELL offer
-    via the existing verified cancel+collect primitive: active_sell in
-    slots 0–2, verified lot cost basis, not owner slow-sell pinned, no
-    recent-fill/progress deferral, offer identity still unchanged on a
-    fresh trusted re-read (recent-fill re-checked immediately before
-    abort), and only when the best sleep candidate's projected profit
-    strictly exceeds the resting offer's remaining expected margin
-    `max(0, net(listed) - cost_unit) * remaining_qty`. Unsold units
-    return to inventory as a tracked held lot (never a fire sale; normal
-    held-lot gates later); an audit `sleep_slot_rotated` records slot,
-    qty, remaining margin and candidate profit. Dry-run only reports
-    `would rotate`; breakers/read-only/blocked cycles skip rotation;
-    normal cycles and awake cycles never run it. Config:
-    `sleep_prep_max_rotations` (0 disables).
+  - **Explicit sleep-prep slot rotation (2026-12-30 extended by §37).**
+    During sleep prep, `_sleep_prep_rotate_slots` may rotate up to
+    `sleep_prep_max_rotations` (default 3 = all three slots) eligible
+    resting offers (active_sell OR active_buy) via the existing verified
+    cancel+collect primitive, even when another slot is already empty, so
+    awake-sized offers are replaced by sleep-sized orders in one prep
+    cycle. Eligibility: active offer in slots 0–2, verified lot cost basis
+    for sells / persisted plan `planned_sell_price` for buys, not owner
+    slow-sell pinned / legacy / held-floor, no recent-fill/progress
+    deferral, offer identity unchanged on fresh trusted re-read, and the
+    matching best sleep candidate's projected profit (up to number of
+    usable candidates) strictly exceeds the resting offer's remaining
+    expected margin `max(0, net(listed) - cost_unit) * remaining_qty`
+    (buys: `(net(planned_sell) - listed) * remaining_qty`). Cancelled
+    units return to inventory as tracked held lots (never a fire sale);
+    `sleep_slot_rotated` audit records kind, slot, qty, remaining margin
+    and candidate profit. Dry-run reports only one preview; breakers/
+    read-only/blocked cycles skip rotation; normal/awake cycles never run
+    it. Config: `sleep_prep_max_rotations` (0 disables; allowed 0..3).
   - **Sleep-pause relogin watchdog.** While explicitly sleep-paused
     (`paused` marker + sleep marker `ready`), `_sleep_relogin_tick`
     (checked in `_wait_while_paused`, interval
@@ -1693,7 +1715,7 @@ Only 3 F2P slots exist, so a slot is a scarce asset, not a scratch pad:
 
 One engine, three user-facing modes over the same non-overridable safety
 envelope (F2P only, slots 0-2, inventory-cash-only buys, bank untouched,
-never collect via GE-main Collect, never sell below after-tax cost / FIFO
+GE-main Collect only for fully completed offers (§38), never sell below after-tax cost / FIFO
 worst-lot guard, F9 panic latch, account pinning, Bridge trust gates).
 Internal canonical names stay ``awake`` / ``afk`` / ``sleep`` for ledger
 and analytics compatibility (`active`/`awake`/`day` alias awake;
@@ -2593,8 +2615,8 @@ and analytics compatibility (`active`/`awake`/`day` alias awake;
     fail-closed on the hardcoded world-301 switcher/member-dialog flows,
     bonds (13190) denylisted from ranking/probes/pre-confirm.
 - Safe subset unchanged in both modes: slots 0-2, inventory-cash-only,
-  bank untouched, no GE-main Collect, existing risk/account/FIFO/basis
-  guards. Members GE extra slots/layout calibration and a dedicated
+  bank untouched, GE-main Collect only for fully completed offers (§38),
+  existing risk/account/FIFO/basis guards. Members GE extra slots/layout calibration and a dedicated
   per-instance config/ledger remain follow-ups; market analysis recommends
   paper-only until shadow gates pass.
 
@@ -2625,3 +2647,234 @@ light profile:
 
 Safety timeouts/polls/verification gates unchanged; fake/test inputs remain
 deterministic. Tests updated in `tests/test_live_fixes_20261229.py`.
+
+
+## 36. 2026-12-30 awake margin-floor experiment (approved live canary)
+
+Shadow gate experiment (`docs/reviews/2026-12-30-shadow-basket-gate-experiment.md`)
+compared one-gate-at-a-time relaxations on fresh live market snapshots:
+baseline averaged 4.3 candidates, 43,020 gp top-3 projected profit and
+22,456 gp/slot-hour; lowering `min_margin_pct_awake` from 2.5% to 2.0%
+averaged 5.7 candidates, 54,090 gp projected profit and 30,145 gp/slot-hour
+(+32% / +26% / +34%), while freshness, volume, ROI and gp/slot-hour
+relaxations added nothing and the 50k order-value floor mostly added
+tiny-ticket clutter. Newly admitted items (Mithril ore, Nature rune, Rune
+warhammer, Raw swordfish) all passed the live `/timeseries` fill-evidence
+gate.
+
+Approved experiment: set the awake margin floor default
+`min_margin_pct_awake = 2.0` (pre-2026-12-24 value) with all other gates
+unchanged: `min_margin_gp=2`, liquidity/volume/freshness/spike/knife/
+realism/timeseries gates, `min_order_value_gp=100,000`,
+`min_profit_per_slot_hour_gp=2,000`, `min_e_roi_h=0.008`, exposure and
+inventory-cash gates. Sleep/AFK margin floors and all safety rules are
+unchanged. Monitor fill rate, stale-offer stalls and realized margin on
+the newly admitted items; revert this default if the canary degrades.
+
+
+## 37. 2026-12-30 sleep sizing for 12h absence + operator preemption fix
+
+Live operator feedback after the 23:15 margin-floor canary:
+(1) pressing Sleep at 23:22:21 while a cycle was running was not noticed
+until the next cycle boundary at 23:23:07 and the daemon kept moving the
+mouse, placed an awake Leather buy, then a sleep Gold amulet order, and
+paused only at 23:23:36; the console also repeated identical no-op lines
+every ~3.5s while fills woke cycles.
+(2) the three resting orders after sleep prep were far too small for a
+12h unattended night (Leather 1,400@163=228,200gp, Gold amulet (u)
+6,100@128=780,800gp, Gold ring 5,100@117=596,700gp; ~1.6M total, and
+two were awake leftovers).
+
+Approved changes (config defaults in `flipper/config.py`; `config.json`
+unchanged):
+- **Sleep orders sized for the 12h absence.**
+  - `sleep_queue_share=0.25` (join) and `share_penny_sleep=0.25`; the
+    seasonal q25 window-flow model (`sleep_flow_quantile=0.25`) is kept,
+    but queue share rises from 0.10/0.15 to 0.25 for both join/penny.
+  - `sleep_buy_limit_windows=3`: a sleep buy may draw on the current
+    remaining 4h limit plus 2 full additional 4h windows;
+    `Config.sleep_buy_limit_capacity(remaining, limit)` is applied in
+    `strategy.rank`, Supervisor live/dry sizing (`_placement`, replacement)
+    and `GEClient.pre_buy_confirm_check`. Awake/AFK keep strict
+    single-window remaining limits.
+  - `sleep_per_item_cap_gp=4_000_000` (still bounded by
+    `per_item_cap_frac=0.25 * equity`, total `exposure_frac_sleep=0.40`,
+    liquid-cash buffer and per-item one-open-position rules). Applied in
+    rank and `GEClient.pre_buy_confirm_check`; awake stays 1M.
+  - `sleep_max_eta_h=12.0` (buy-leg ETA hard cap aligned with 12h window).
+  - Supervisor sleep placement spreads remaining sleep exposure over the
+    still-empty slots (`remaining_exposure / empty_slots_left`) so all
+    three F2P slots get large diversified orders instead of the first
+    max-size item consuming the whole 40% exposure budget.
+- **Sleep prep rotates awake-sized resting offers (buys AND sells).**
+  `_sleep_prep_rotate_slots` now supports `sleep_prep_max_rotations=3`
+  (one prep cycle can replace all three slots) and rotates active buys
+  (requires persisted plan `planned_sell_price`; missing plan skips
+  fail-closed) as well as active sells. It runs even when a slot is
+  already empty (to resize/replace other occupied slots), caps rotations
+  by usable sleep candidates, and keeps all identity/recent-fill/verified
+  cancel+collect guards. Cancelled partial fills become tracked held lots.
+  Dry-run reports only the first would-rotate preview.
+- **Operator controls preempt running cycles between atomic flows.**
+  `_operator_stop_requested()` checks pause/sleep/mode markers; it is
+  checked at cycle stage boundaries, before new buys/sells/Confirm,
+  inside buy candidate loops, and inside ranking/timeseries loops and
+  sleep-flow prefetch. An in-progress atomic GE flow still finishes
+  safely (no mid-flow mouse/keyboard abandonment), then the cycle stops
+  before the next high-level action; the sleep request is handled at the
+  next cycle boundary without placing further awake orders. During sleep
+  prep its own `request` marker is expected; manual pause, mode switch,
+  or cancelling the sleep marker stops the prep. Fresh live daemon
+  instances only (bare test instances never preempt from files).
+- **Console no-op log spam reduced.** `_cycle_inner` log output suppresses
+  exact duplicate quiet notes ("no candidate clears", "still EMPTY -",
+  "STALL", "owner slow-sell:") within 60s; action trace still records
+  every cycle and first occurrence always logs.
+
+
+## 38. 2026-12-31 - Sleep Confirm fix, quantity `k` shorthand, main Collect
+
+- **Sleep duplicate Confirm gate fixed.** The live 23:50 Maple longbow
+  sleep prep (13,000 @256 = 3,328,000 gp) was refused by
+  `Supervisor._before_buy_confirm`, which still enforced awake caps
+  (1M per-item cap, single-window remaining buy limit, held-inventory
+  basis cap) after the GEClient sleep gate had already admitted sleep
+  sizing. The Supervisor hook now mirrors sleep mode (mode kwarg /
+  5th positional / `self.mode` / pending context): `sleep_per_item_cap_gp`,
+  `_sleep_limit_capacity`, sleep exposure fraction, and the awake
+  held-basis cap is skipped for sleep buys (accounting-incomplete still
+  fails closed). Awake/AFK gates are unchanged. Regression coverage in
+  `tests/test_sleep_scale_and_preemption.py` (`SleepPreBuyConfirmTests`)
+  plus the live-state dry check for Maple 13k@256 / Silver ore 39k@55 /
+  Steel nails 39k@19.
+- **Quantity prompt `k` shorthand.** Exact-thousand quantities type the
+  shorter OSRS number form when it is shorter (e.g. 13,000 -> `13k`,
+  39,000 -> `39k`, 1,000 -> `1k`); non-multiples and prices keep full
+  digits. `type_digits` accepts digits with an optional trailing `k`
+  (still rejects arbitrary letters). `verify_setup_entry`/total gates
+  still verify the resulting full numeric field. Tests:
+  `tests/test_prefill_skip.py`, `tests/test_pacing_optimizer.py`.
+- **GE-main Collect button for fully completed offers.** Owner-requested
+  faster collection: when one or more tracked offers are fully completed
+  (`BOUGHT`/`SOLD`), Supervisor now clicks the main GE window Collect
+  button once (`GEClient.collect_main_menu`, frame `MAIN_COLLECT_BTN =
+  (810, 168)`) instead of opening each offer view. Safety gates: verified
+  `GE_OPEN` screen, fresh trusted Bridge identity/unmodified completion
+  state for every targeted slot, no cancelled offers on the board
+  (cancelled refunds/partial aborts stay on the verified offer-view
+  boxes), inventory reserve/headroom check covering every collectable
+  item box including partial fills of active buys, and per-slot Bridge
+  `EMPTY` + collection-event verification (`collected`/`cleared` via
+  `_collection_confirmed`). Ledger events/board reconcile as before; then
+  the normal completed-buy sell-leg/held accounting and completed-sell
+  round-trip recording run. If the client method is unavailable/refuses
+  or gating fails, the existing per-slot offer-view path is the fallback.
+  Live evidence 2026-12-31 23:59:02: owner clicked main Collect while slot
+  2 Gold ring (5,100) was complete and slot 1 Gold amulet (u) was active
+  partially filled (3,912/6,100): Gold ring landed in inventory noted
+  (item id 1636, Bank cache unchanged/not touched) and the partial Gold
+  amulet box (3,912) was also swept into inventory; Bridge emitted
+  `cleared` slot 2 + `collected` slot 1, and ledger reconciliation/holds
+  handle the swept partial (active offer `collectedQuantity` updates).
+  Tests: `tests/test_main_collect.py`. The main Collect button is limited
+  to completed offers; never open/use bank collection boxes or bank
+  withdrawal/deposit.
+
+## 39. 2026-12-31 - Unattended daily schedule, Jagex Launcher client recovery, health rebaseline fix
+
+- **Daily wall-clock schedule** (`flipper/schedule.py`, `--unattended` /
+  `--daily-schedule`): local time SLEEP 20:00-06:00 (10h), AFK
+  06:00-10:00 (4h before), ACTIVE 10:00-16:00 (6h), AFK 16:00-20:00
+  (4h after). Entering SLEEP writes `schedule_sleep` ownership marker
+  and the existing sleep `request`; the normal prep/turnover cycle runs
+  and pauses with `sleep=ready` + `paused` after the trusted boundary
+  check. At 06:00 the schedule auto-wakes **only its own scheduled
+  sleep** (removes its pause/sleep markers, mode -> AFK), clearing the
+  ownership marker. Manual pause is respected (no sleep prep starts
+  while manually paused); manual wake during SLEEP writes
+  `schedule_override` holding the restored mode until the next boundary.
+  SLEEP prep failure/incomplete still pauses safely and still auto-wakes
+  at the window end. Panic/risk breakers are never touched. Config
+  defaults stay disabled; CLI flags enable it, so `config.json` is
+  unchanged. Tests: `tests/test_daily_schedule.py`.
+- **Automatic RuneLite reopen via Jagex Launcher**
+  (`flipper/client_recovery.py`, `--client-recovery` /
+  `--unattended`): detects missing actual client window (client window
+  filters exclude `RuneLite Launcher` splash and require min 400x300,
+  prefer largest), launches/reuses `JagexLauncher.exe`, maximizes it,
+  captures via PrintWindow, finds the yellow Play button blob + OCR
+  confirms `Play` on the crop, clicks via the F9-aware InputController,
+  waits for the real RuneLite window, and rebinds. Reopened clients can
+  leave a stale old Bridge snapshot that still says `loggedIn=True`;
+  Supervisor now runs a bounded recovery login/GE navigation
+  (`_ensure_open` + wait for fresh trusted Bridge) before trading, and
+  clears the recovery window once fresh trusted state is restored.
+  Never types passwords/2FA; missing Play button/launcher fails closed;
+  retries every `client_recovery_retry_s` (60s default). Live rehearsal
+  2026-12-31 12:39-12:45: closed RuneLite, daemon launched Jagex
+  Launcher, clicked Play at (2172,551), reopened RuneLite PID 42060,
+  rebound actual game window, stale Bridge triggered login flow, client
+  logged in (world 301), fresh trusted Bridge restored, active offers
+  untouched. Tests: `tests/test_client_recovery.py`,
+  `tests/test_input_safety.py` (window filter).
+- **Health rebaseline clock fix**: `_maybe_rebaseline_stable_health`
+  captured `now` before `_note_health_observation` stamped `obs_last`
+  with a newer `_now()`, so on a real advancing clock `now < obs_last`
+  reset the 60s spike timer every cycle. The live 12:36 daemon remained
+  stuck on a one-off `writeFailures` 13->14 spike until the clock capture
+  was moved after the observation stamp. Regression:
+  `tests/test_turnover_mode.py::test_advancing_clock_rebaselines_stable_health_spike`.
+- **Unattended-desktop lesson**: a locked screen / display sleep turns
+  captures black; powercfg AC standby/monitor timeouts were set to 0 and
+  ScreenSaveActive=0. Also weekly/daily scheduled task watchdog
+  `OsrsFlipperWatchdog` every 5 minutes invokes
+  `flipper_watchdog.py --launcher relaunch_live.py`; wrapper passes
+  `--live --unattended`.
+
+## 40. 2026-12-31 - Default world 418, minimap GE octagon reorientation
+
+- **World 418 default** (`flipper/config.py`, `flipper/world_switcher.py`,
+  `flipper/ge.py`): `Config.default_world = 418` (config.json untouched).
+  `relogin` now reads the login screen's bottom-left world box with
+  WinRT OCR; when not on the target world it clicks the template-verified
+  `login_world_box` to open the selector. The "Select a world" page rows
+  (21 per column, 42 per page, fixed game font) are read by a small
+  digit-template reader (`templates/world_digits/*`) anchored to the
+  matched `world_confirm` centre; unreadable/ambiguous cells fail
+  closed. Each digit cell is thresholded relative to its own pill
+  background (70th-percentile brightness x 0.55, clamped 45-95), so the
+  bright highlighted/current row and the dark-red PvP row read correctly
+  (real page-3 frame with world 418 highlighted and world 392 PvP is
+  locked in `tests/test_world_418.py`). Pages advance via the
+  `world_next_page` template only when the target is above the readable
+  page max (bounded 10 pages); once found, the target row is clicked and
+  Confirm follows (max 3 rounds). On the 1435x949 frame world 418 is
+  page 3, right column row 9 -> click (724,449). Hardcore
+  still refuses the main-game world switcher; legacy `world_free_row`
+  world 301 selection remains only when no default world is configured.
+  The currently logged-in character is not forcibly logged out; the
+  default applies on the next relogin/startup. Tests:
+  `tests/test_world_418.py`.
+- **Minimap reorientation via GE octagon white lines**
+  (`flipper/minimap.py`, `flipper/ge.py`): on an UNKNOWN world view with
+  fresh Bridge login evidence, locate the minimap disk in the upper-right
+  HUD, build a white-pixel mask (RGB all >=140) inside the map interior,
+  and correlate a north-up octagon perimeter template (apothem ~69 px,
+  ±0.75 px) using white-mask hits / visible template weight. Icons are
+  ignored (they move relative to the player); score >=0.50 with enough
+  visible perimeter confirms the GE octagon and localizes its centre.
+  When the octagon centre is >28 px from the minimap centre (player),
+  left-click the minimap toward it, clamped to <=100 px from centre
+  (inside the walkable map interior, never HUD orbs/border), then poll
+  while walking until converged/stalled/max 14 s; at most 4 minimap
+  clicks per navigation call. Missing/weak detection or no walking
+  progress falls back to the existing camera-raise + hover-verified
+  booth/clerk path. Offline tests: `tests/test_minimap_navigation.py`
+  (synthetic translated/clipped octagons with moving icons, no-octagon
+  negative, real in-game frame check, click clamp/stop radius, and
+  `_navigate_to_ge_open` integration). World-418 login/recovery was
+  live-validated 2026-12-31; minimap walking itself was not exercised in
+  that run because the character logged back in at the GE (the path
+  stays offline-tested and falls back to the existing search).
+- **Relogin timeout**: `GEClient.relogin` default timeout raised 45s ->
+  75s to cover OCR + page scan + world confirmation.

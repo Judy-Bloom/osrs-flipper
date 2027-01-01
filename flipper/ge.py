@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import inspect
 import enum
+import hashlib
 import logging
 import math
 import os
@@ -23,7 +24,8 @@ log = logging.getLogger(__name__)
 import cv2
 import numpy as np
 
-from . import economics, plugin_state as ps
+from . import economics, minimap as _minimap, plugin_state as ps
+from . import world_switcher as _world_switcher
 from .capture import ScreenCapture, WindowInfo, find_window_info, get_window_rect
 from .config import Config
 from .input_controller import InputController, PanicHalt, VK_UP
@@ -279,6 +281,9 @@ SLOT_CENTERS = [  # whole slot panel centre (opens offer-status view)
 SEARCH_ICON = (200, 242)       # item box on the setup screen (opens search)
 QTY_FIELD = (255, 372)         # quantity text field
 PRICE_FIELD = (660, 372)       # price-per-item text field
+PRICE_MINUS_BTN = (466, 373)   # -1 gp arrow button left of price field
+PRICE_PLUS_BTN = (858, 373)    # +1 gp arrow button right of price field
+SETUP_PRICE_ARROW_MAX_CLICKS = 2  # arrows when prefill is within a couple gp
 # Safe non-interactive setup-screen hover point (GE title bar area): used
 # to park the cursor after qty/price entry so the qty/price '...' button
 # hover tooltip ("Enter quantity"/"Enter price") does not cover the total
@@ -293,6 +298,7 @@ ABORT_BTN = (650, 530)         # red X on offer-status screen (aborts; no confir
 EDIT_BTN = (610, 530)          # pencil on offer-status screen (reopens setup to edit price)
 OFFER_ITEM_BOX = (755, 550)    # item box on offer-status screen (collects items to inventory)
 OFFER_COINS_BOX = (825, 550)   # coins box on offer-status screen (collects coins to inventory)
+MAIN_COLLECT_BTN = (810, 168)  # GE main-window Collect button (collects completed/boxed offers to inventory)
 # GE offer-view click settles (live 2026-12-27: collecting the cancelled
 # offer/cash immediately after the offer screen/cancel state flipped, or
 # clicking the coin box right after the item box, landed before the UI
@@ -468,6 +474,10 @@ class GEClient:
         # observed slow confirm while still bounded.
         self._confirm_open_timeout_s = 15.0
         self._bridge_poll_timeout_s = 15.0
+        self.last_abort_preclick_refused = False
+        self.last_abort_no_cancel = False
+        self.last_abort_ui_state = None
+        self.last_abort_click_count = 0
 
     # -- small shared helpers ------------------------------------------------
     def _assert_not_panicked(self) -> None:
@@ -638,10 +648,20 @@ class GEClient:
     def open(self) -> bool:
         info = None
         try:
-            info = find_window_info(self.cfg.window_title_contains)
+            info = find_window_info(
+                self.cfg.window_title_contains,
+                exclude_title_substrings=("launcher", "splash"),
+                min_size=(400, 300), prefer_largest=True)
+        except TypeError:
+            # Legacy test double with a narrow signature.
+            try:
+                info = find_window_info(self.cfg.window_title_contains)
+            except Exception:
+                info = None
         except Exception:
             info = None
         if info is not None:
+            _prev_pid = getattr(self, "window_pid", None)
             self.hwnd = info.hwnd
             self.window_pid = info.pid
             self.window_class = info.class_name
@@ -649,6 +669,11 @@ class GEClient:
             self.window_title = info.title
             self.expected_window_size = tuple(info.size)
             self.origin = (info.rect[0], info.rect[1])
+            if _prev_pid is not None and _prev_pid != info.pid:
+                # New RuneLite process after update/reopen: reset the
+                # login-camera state so the next ensure/relogin starts clean.
+                self._camera_raised_for_login = False
+                self._last_bridge_state_checked = None
             if self.capture is not None and hasattr(self.capture, "bind"):
                 try:
                     self.capture.bind(info.hwnd, expected_size=info.size)
@@ -1040,6 +1065,32 @@ class GEClient:
         return State.UNKNOWN, matches
 
     def detect(self, frame: np.ndarray) -> tuple[State, dict]:
+        """Memoized wrapper around ``_detect_uncached`` keyed by pixel bytes.
+
+        Repeated polls/wait_for_state loops often grab identical frames
+        (screen has not repainted yet). Re-hashing a frame costs a few ms
+        while a full lazy detect is ~0.25-0.9s on this CPU, so identical
+        pixels reuse the exact deterministic result. Any pixel change
+        misses the one-entry cache and re-runs full detection.
+        """
+        key = None
+        try:
+            arr = np.asarray(frame)
+            if arr.ndim >= 3 and arr.shape[2] >= 3 and arr.size:
+                key = (arr.shape, hashlib.sha1(
+                    np.ascontiguousarray(arr[:, :, :3]).tobytes()
+                ).digest())
+        except Exception:
+            key = None
+        cache = getattr(self, "_detect_cache", None)
+        if key is not None and cache is not None and cache[0] == key:
+            return cache[1], dict(cache[2])
+        state, matches = self._detect_uncached(frame)
+        if key is not None:
+            self._detect_cache = (key, state, dict(matches))
+        return state, matches
+
+    def _detect_uncached(self, frame: np.ndarray) -> tuple[State, dict]:
         """Fast deterministic state detection: lazy priority evaluation.
 
         Checks run in the EXACT historical priority order, each inside
@@ -2516,6 +2567,71 @@ class GEClient:
                     and _unc < baseline:
                 break
 
+    def _offer_progress_tuple(self, offer):
+        if not isinstance(offer, dict):
+            return None
+        return (str(offer.get("state") or "").upper(),
+                self._bridge_int(offer.get("itemId", offer.get("item_id"))),
+                self._bridge_int(offer.get("listedPrice", offer.get("price"))),
+                self._bridge_int(offer.get("totalQuantity", offer.get("total"))),
+                self._bridge_int(offer.get("completedQuantity",
+                                           offer.get("completed_quantity"))) or 0,
+                self._bridge_int(offer.get("collectedQuantity",
+                                           offer.get("collected_quantity"))) or 0,
+                None if offer.get("placedAt", offer.get("placed_at")) is None
+                else str(offer.get("placedAt", offer.get("placed_at"))))
+
+    def _collect_slot_snapshot(self):
+        state = self._read_bridge_safe()
+        snap = {}
+        if isinstance(state, dict):
+            try:
+                for slot, o in self._bridge_offers(state).items():
+                    if not isinstance(o, dict):
+                        continue
+                    try:
+                        si = int(slot)
+                    except (TypeError, ValueError):
+                        continue
+                    snap[si] = (
+                        str(o.get("state") or "").upper(),
+                        self._bridge_int(o.get("itemId", o.get("item_id"))),
+                        self._bridge_int(o.get("listedPrice", o.get("price"))),
+                        self._bridge_int(o.get("totalQuantity", o.get("total"))),
+                        self._bridge_int(o.get("completedQuantity",
+                                               o.get("completed_quantity"))),
+                        self._bridge_int(o.get("collectedQuantity",
+                                               o.get("collected_quantity"))),
+                        self._bridge_int(o.get("collectedCoins",
+                                               o.get("collected_coins"))),
+                        str(o.get("placedAt", o.get("placed_at"))),
+                    )
+            except Exception:
+                snap = {}
+        return state, snap
+
+    @staticmethod
+    def _collect_cross_slot_diff(pre_snap, cur_snap, target_slot):
+        """Other-slot payout/state changes observed during our click."""
+        if not isinstance(pre_snap, dict) or not isinstance(cur_snap, dict):
+            return {}
+        out = {}
+        for slot, cur in cur_snap.items():
+            if slot == target_slot:
+                continue
+            prev = pre_snap.get(slot)
+            if prev == cur or prev is None:
+                continue
+            # Another slot gained collected items/coins, or transitioned
+            # to EMPTY/CANCELLED during our click window.
+            _payout_state = (cur[0] != prev[0]
+                             and cur[0] in ("EMPTY", "CANCELLED_BUY",
+                                            "CANCELLED_SELL"))
+            if _payout_state or (cur[5] or 0) > (prev[5] or 0) \
+                    or (cur[6] or 0) > (prev[6] or 0):
+                out[slot] = {"before": prev, "after": cur}
+        return out
+
     def _bridge_slot_matches(self, slot_index, expected_item_id=None,
                              expected_listed_price=None,
                              expected_placed_at=None):
@@ -2541,47 +2657,87 @@ class GEClient:
                                f"{placed!r} != expected {expected_placed_at!r}"), state, offer
         return True, "match", state, offer
 
-    def collect_offer(self, slot_index: int, expected_item_id: int | None = None) -> State:
+    def collect_offer(self, slot_index: int, expected_item_id: int | None = None,
+                      expected_listed_price: int | None = None,
+                      expected_placed_at=None,
+                      expected_total_quantity: int | None = None) -> State:
         """Collect one completed offer through the offer view: click BOTH
         collection boxes (items may land in box 1 and coins in box 2 or
         vice versa), but only while the screen is still GE_OFFER and
-        (when expected_item_id is given) Bridge still shows that item in
-        the slot. Stops clicking immediately if the view vanishes or the
-        Bridge slot becomes EMPTY/mismatched. Never uses the GE-main
-        Collect button (that sends contents to the bank)."""
+        (when expectations are given) Bridge still shows that exact
+        offer identity in the slot. Stops clicking immediately if the
+        view vanishes, the Bridge identity/progress changes unexpectedly,
+        or another slot shows an unexpected collection payout during our
+        click window. Never uses the GE-main Collect button."""
         self._check_usable_slot(slot_index)
+        self.last_collect_cross_slot = None
         self._ui_event("FLOW", f"collect_start slot={slot_index} item={expected_item_id}")
         state = self.view_offer(slot_index)
         if state is not State.GE_OFFER:
             return state
         if getattr(self.input, "dry_run", True):
             return self.wait_for_state(State.GE_OPEN)
-        # Box 1 only from a verified offer view (+ Bridge identity).
+        # Box 1 only from a verified offer view (+ full Bridge identity).
         _baseline_offer = None
-        if expected_item_id is not None:
-            ok, reason, _bs, _offer = self._bridge_slot_matches(
-                slot_index, expected_item_id=expected_item_id)
+        _has_expect = (expected_item_id is not None
+                       or expected_listed_price is not None
+                       or expected_placed_at is not None)
+        def _slot_match():
+            _kw = {"expected_item_id": expected_item_id}
+            if expected_listed_price is not None:
+                _kw["expected_listed_price"] = expected_listed_price
+            if expected_placed_at is not None:
+                _kw["expected_placed_at"] = expected_placed_at
+            try:
+                return self._bridge_slot_matches(slot_index, **_kw)
+            except TypeError:
+                # Legacy/test monkeypatch with narrow signature.
+                return self._bridge_slot_matches(slot_index,
+                                                 expected_item_id=expected_item_id)
+
+        if _has_expect:
+            ok, reason, _bs, _offer = _slot_match()
             if not ok:
                 print(f"  !! collect refused: {reason}")
                 self.save_failure("collect_bridge_mismatch", reason)
                 return self._safe_back_to_open()
+            if expected_total_quantity is not None and _offer is not None:
+                _tot = self._bridge_int(_offer.get("totalQuantity",
+                                                   _offer.get("total")))
+                if _tot is not None and _tot != expected_total_quantity:
+                    self.save_failure(
+                        "collect_total_mismatch",
+                        f"slot {slot_index} total {_tot} != expected {expected_total_quantity}")
+                    return self._safe_back_to_open()
             _baseline_offer = _offer
         # Let the just-opened offer view paint before touching a box.
         self._settle_sleep(OFFER_COLLECT_SETTLE_S)
         state = self._observed_state()[0]
         if state is not State.GE_OFFER:
             return state
+        _pre_state, _pre_snap = self._collect_slot_snapshot() if _has_expect else (None, {})
         self._click_frame_verified(*OFFER_ITEM_BOX)
         self._poll_after_collect_click(
             slot_index, expected_item_id=expected_item_id,
             baseline_offer=_baseline_offer)
+        if _has_expect and _pre_snap:
+            _cur_state, _cur_snap = self._collect_slot_snapshot()
+            _cross = self._collect_cross_slot_diff(_pre_snap, _cur_snap, slot_index)
+            if _cross:
+                self.last_collect_cross_slot = {
+                    "slot": slot_index, "changes": _cross}
+                self.save_failure(
+                    "collect_cross_slot_payout",
+                    f"slot {slot_index} collect saw other-slot payout {_cross}")
+                self._ui_event("COLLECT",
+                               f"slot={slot_index} cross-slot payout detected {_cross}")
+                return self._safe_back_to_open()
         state = self._observed_state()[0]
         if state is not State.GE_OFFER:
             return state
         offer = _baseline_offer
-        if expected_item_id is not None:
-            ok, reason, _bs, offer = self._bridge_slot_matches(
-                slot_index, expected_item_id=expected_item_id)
+        if _has_expect:
+            ok, reason, _bs, offer = _slot_match()
             slot_state = str((offer or {}).get("state") or "").upper()
             if not ok or slot_state == "EMPTY":
                 print(f"  !! collect stopping before box 2: {reason} state={slot_state}")
@@ -2596,15 +2752,78 @@ class GEClient:
         self._poll_after_collect_click(
             slot_index, expected_item_id=expected_item_id,
             baseline_offer=offer)
+        if _has_expect and _pre_snap:
+            _cur_state, _cur_snap = self._collect_slot_snapshot()
+            _cross = self._collect_cross_slot_diff(_pre_snap, _cur_snap, slot_index)
+            if _cross:
+                self.last_collect_cross_slot = {
+                    "slot": slot_index, "changes": _cross}
+                self.save_failure(
+                    "collect_cross_slot_payout",
+                    f"slot {slot_index} collect saw other-slot payout {_cross}")
+                self._ui_event("COLLECT",
+                               f"slot={slot_index} cross-slot payout detected {_cross}")
+                return self._safe_back_to_open()
         state = self._observed_state()[0]
         if state is State.GE_OFFER:
             return self._safe_back_to_open()
         return state
 
-    def collect_offer_coins(self, slot_index: int, expected_item_id: int | None = None) -> State:
+    def collect_main_menu(self, slots=None) -> State:
+        """Click the GE main-window Collect button once.  Collects all
+        fully completed offers (and any collected partial-fill boxes) to
+        inventory in one click; never uses bank collection boxes.  Only
+        clicks from a verified GE_OPEN screen, and when ``slots`` are
+        given a fresh Bridge read must still show every expected slot in
+        a fully-completed BOUGHT/SOLD state.  Caller independently polls
+        Bridge for per-slot EMPTY + collection events."""
+        self.last_collect_main_clicked = False
+        expected = []
+        for s in (slots or []):
+            try:
+                si = int(s)
+            except (TypeError, ValueError):
+                return State.UNKNOWN
+            self._check_usable_slot(si)
+            expected.append(si)
+        self._ui_event("FLOW", f"collect_main_start slots={expected}")
+        state = self._observed_state()[0]
+        if state is not State.GE_OPEN:
+            self._ui_event("COLLECT", f"main refused state={state.value}")
+            return state
+        if getattr(self.input, "dry_run", True):
+            print("  [dry-run] would click GE main Collect")
+            return state
+        if expected:
+            try:
+                st = self._read_bridge_safe()
+            except Exception:
+                st = None
+            if isinstance(st, dict):
+                for si in expected:
+                    offer = self._bridge_offer(st, si) or {}
+                    ost = str(offer.get("state") or "").upper()
+                    if ost not in ("BOUGHT", "SOLD"):
+                        self._ui_event(
+                            "COLLECT",
+                            f"main refused slot={si} state={ost or 'unknown'}")
+                        return state
+        self._click_frame_verified(*MAIN_COLLECT_BTN)
+        self.last_collect_main_clicked = True
+        self._ui_event("COLLECT", f"main clicked slots={expected}")
+        return State.GE_OPEN
+
+    def collect_offer_coins(self, slot_index: int, expected_item_id: int | None = None,
+                            expected_listed_price: int | None = None,
+                            expected_placed_at=None,
+                            expected_total_quantity: int | None = None) -> State:
         """Completed-sell collection: same safe two-box flow as
         collect_offer (sale proceeds can appear in either box)."""
-        return self.collect_offer(slot_index, expected_item_id=expected_item_id)
+        return self.collect_offer(
+            slot_index, expected_item_id=expected_item_id,
+            expected_listed_price=expected_listed_price,
+            expected_placed_at=expected_placed_at,
+            expected_total_quantity=expected_total_quantity)
 
     def abort_offer(self, slot_index: int, expected_item_id: int | None = None,
                     expected_listed_price: int | None = None,
@@ -2617,11 +2836,15 @@ class GEClient:
         backs out immediately without touching collection coords."""
         self._check_usable_slot(slot_index)
         self.last_abort_preclick_refused = False
+        self.last_abort_no_cancel = False
+        self.last_abort_ui_state = None
+        self.last_abort_click_count = 0
         self._ui_event("FLOW", f"abort_start slot={slot_index} item={expected_item_id} price={expected_listed_price}")
         has_expectations = any(v is not None for v in (
             expected_item_id, expected_listed_price, expected_placed_at))
         skip_red_x = False
         bridge_offer_state = None
+        _locked_progress = None
         if not getattr(self.input, "dry_run", True) and (
                 has_expectations or getattr(self, "bridge_reader", None) is not None):
             ok, reason, _bs, offer = self._bridge_slot_matches(
@@ -2661,6 +2884,14 @@ class GEClient:
                 return self._safe_back_to_open()
             if bridge_offer_state.startswith("CANCELLED"):
                 skip_red_x = True
+            else:
+                _locked_progress = self._offer_progress_tuple(offer)
+                if _locked_progress is None \
+                        or _locked_progress[0] not in ("BUYING", "SELLING") \
+                        or _locked_progress[3] is None:
+                    self.save_failure("abort_identity_incomplete",
+                                      f"slot {slot_index} missing progress fields")
+                    return self._safe_back_to_open()
         if not skip_red_x:
             # Let the offer view finish painting so the red X lands.
             self._settle_sleep(OFFER_VIEW_SETTLE_S)
@@ -2678,9 +2909,12 @@ class GEClient:
                 _st2 = str((_offer2 or {}).get("state") or "").upper()
                 _done2 = int((_offer2 or {}).get("completedQuantity") or 0) \
                     if isinstance(_offer2, dict) else None
+                _progress2 = self._offer_progress_tuple(_offer2)
                 if (not _ok2
                         or (_pre_done is not None and _done2 is not None
                             and _done2 != _pre_done)
+                        or (_locked_progress is not None
+                            and _progress2 != _locked_progress)
                         or _st2.startswith("CANCELLED")
                         or _st2 in ("SOLD", "BOUGHT", "EMPTY")):
                     self.save_failure(
@@ -2692,8 +2926,30 @@ class GEClient:
                 state = self._observed_state()[0]
                 if state is not State.GE_OFFER:
                     return state
+            # Final trusted read AFTER visual verification and immediately
+            # before the red-X click: bind full identity + exact done
+            # through the last possible instant.
+            if (has_expectations or getattr(self, "bridge_reader", None) is not None) \
+                    and _locked_progress is not None:
+                _ok3, _reason3, _bs3, _offer3 = self._bridge_slot_matches(
+                    slot_index, expected_item_id=expected_item_id,
+                    expected_listed_price=expected_listed_price,
+                    expected_placed_at=expected_placed_at)
+                _st3 = str((_offer3 or {}).get("state") or "").upper()
+                if not _ok3 or self._offer_progress_tuple(_offer3) != _locked_progress \
+                        or _st3 not in ("BUYING", "SELLING"):
+                    self.save_failure(
+                        "abort_progress_changed_preclick",
+                        f"slot {slot_index} final pre-click identity/progress changed "
+                        f"({_reason3 or _st3 or 'state changed'}; "
+                        f"locked {_locked_progress})")
+                    self._ui_event("ABORT",
+                                   f"slot={slot_index} preclick progress changed - deferred")
+                    return self._safe_back_to_open()
             try:
                 self.click_frame(*ABORT_BTN)
+                self.last_abort_click_count = int(
+                    getattr(self, "last_abort_click_count", 0) or 0) + 1
             except (RuntimeError, ValueError) as e:
                 # Pre-click refusal (e.g. foreground verify failed):
                 # nothing was sent - return fast, NO Bridge poll, NO
@@ -2708,6 +2964,8 @@ class GEClient:
             cancelled = False
             emptied = False
             saw_bridge = False
+            retried_red_x = False
+            retry_poll = max(1, int(round(3.5 / 0.25)))
             for poll in range(max_polls):
                 self._sleep(0.25)
                 bstate = self._read_bridge_safe()
@@ -2728,6 +2986,46 @@ class GEClient:
                         cancelled = True
                         break
                     if st in ("BUYING", "SELLING"):
+                        # One bounded same-position retry when the first
+                        # red-X click clearly did not reach Bridge (the
+                        # view is still GE_OFFER and exact identity +
+                        # progress are unchanged).  Never retries blind:
+                        # skips if UI left the offer view or progress moved.
+                        if (not retried_red_x
+                                and _locked_progress is not None
+                                and timeout_s >= 6.0
+                                and poll >= retry_poll
+                                and poll < max_polls - 8
+                                and getattr(self, "capture", None) is not None
+                                and callable(getattr(self, "_observed_state", None))):
+                            try:
+                                _ui = self._observed_state()[0]
+                            except Exception:
+                                _ui = None
+                            if _ui is State.GE_OFFER:
+                                try:
+                                    _okr, _rr, _bsr, _orr = self._bridge_slot_matches(
+                                        slot_index,
+                                        expected_item_id=expected_item_id,
+                                        expected_listed_price=expected_listed_price,
+                                        expected_placed_at=expected_placed_at)
+                                except Exception:
+                                    _okr = False
+                                if _okr and self._offer_progress_tuple(_orr) == _locked_progress:
+                                    retried_red_x = True
+                                    self._ui_event(
+                                        "ABORT",
+                                        f"slot={slot_index} red-X retry "
+                                        f"(Bridge still active after {(poll + 1) * 0.25:.1f}s)")
+                                    self._settle_sleep(OFFER_VIEW_SETTLE_S)
+                                    try:
+                                        self.click_frame(*ABORT_BTN)
+                                        self.last_abort_click_count = int(
+                                            getattr(self, "last_abort_click_count", 1) or 1) + 1
+                                    except (RuntimeError, ValueError) as e:
+                                        self._ui_event(
+                                            "ABORT",
+                                            f"slot={slot_index} red-X retry refused ({e})")
                         continue
                     if offer is not None:
                         continue
@@ -2739,9 +3037,20 @@ class GEClient:
                     return self._safe_back_to_open()
                 return cur
             if saw_bridge and not cancelled:
+                self.last_abort_no_cancel = True
+                ui_val = None
+                try:
+                    if getattr(self, "capture", None) is not None \
+                            and callable(getattr(self, "_observed_state", None)):
+                        _ui_state = self._observed_state()[0]
+                        ui_val = getattr(_ui_state, "value", str(_ui_state))
+                except Exception:
+                    ui_val = None
+                self.last_abort_ui_state = ui_val
                 self.save_failure(
                     "abort_bridge_no_cancel",
-                    f"slot {slot_index} did not reach CANCELLED_*/EMPTY after red X")
+                    f"slot {slot_index} did not reach CANCELLED_*/EMPTY after red X "
+                    f"(clicks={self.last_abort_click_count}, ui={ui_val or 'unknown'})")
                 return State.UNKNOWN
         # Collect boxes only from a verified GE_OFFER screen.
         state = self._observed_state()[0]
@@ -2946,7 +3255,90 @@ class GEClient:
         self._camera_raised_for_login = True
         return True, True
 
-    def relogin(self, timeout_s: float = 45.0) -> bool:
+    def _read_login_world(self, frame):
+        """OCR the login screen's bottom-left world selector box.
+
+        Returns the integer world id (e.g. 418) or None when the box /
+        OCR is unavailable.  Pure read-only; never sends input."""
+        if frame is None or getattr(frame, "ndim", 0) != 3:
+            return None
+        try:
+            m = self._vision_find_roi(frame, "login_world_box",
+                                      threshold=0.85)
+            if m is None:
+                return None
+            cx, cy = int(round(m.center[0])), int(round(m.center[1]))
+            x1 = max(0, cx - 150)
+            x2 = min(frame.shape[1], cx + 150)
+            y1 = max(0, cy - 60)
+            y2 = min(frame.shape[0], cy + 20)
+            crop = frame[y1:y2, x1:x2]
+            if crop.size == 0:
+                return None
+            from . import ocr as _ocr_mod
+            from PIL import Image as _PILImage
+            big = cv2.resize(crop, None, fx=2, fy=2,
+                             interpolation=cv2.INTER_CUBIC)
+            big = cv2.copyMakeBorder(big, 12, 12, 12, 12,
+                                     cv2.BORDER_CONSTANT,
+                                     value=(255, 255, 255))
+            pil = _PILImage.fromarray(cv2.cvtColor(big, cv2.COLOR_BGR2RGB))
+            backend = _ocr_mod.WinRtOcr(timeout_s=8.0)
+            texts = _ocr_mod._external_read_many([pil], backend)
+            for t in texts or []:
+                mm = re.search(r"World\s*([0-9]{3})", str(t), re.I)
+                if mm:
+                    return int(mm.group(1))
+        except PanicHalt:
+            raise
+        except Exception:
+            pass
+        return None
+
+    def _login_world_box_center(self, frame):
+        """Click point inside the login screen's bottom-left world box."""
+        if frame is None:
+            return None
+        try:
+            m = self._vision_find_roi(frame, "login_world_box",
+                                      threshold=0.85)
+            if m is None:
+                return None
+            # Template matched the box's lower ("Mode: ...") line; the
+            # box centre sits ~17 px above it.
+            return (int(round(m.center[0])),
+                    int(round(m.center[1])) - 17)
+        except PanicHalt:
+            raise
+        except Exception:
+            return None
+
+    def _switcher_read_rows(self, frame, confirm_center):
+        try:
+            return _world_switcher.read_world_rows(
+                frame, confirm_center, getattr(self.cfg, "templates_dir", ""))
+        except PanicHalt:
+            raise
+        except Exception:
+            return {}
+
+    def _switcher_next_page_center(self, frame):
+        if frame is None or getattr(frame, "ndim", 0) != 3:
+            return None
+        try:
+            h, w = frame.shape[:2]
+            roi = (0, int(h * 0.80), min(w, int(w * 0.78)), h)
+            m = self._vision_find_roi(frame, "world_next_page",
+                                      threshold=0.85, roi=roi)
+            if m is None:
+                return None
+            return (int(round(m.center[0])), int(round(m.center[1])))
+        except PanicHalt:
+            raise
+        except Exception:
+            return None
+
+    def relogin(self, timeout_s: float = 75.0) -> bool:
         """Walk the saved-session login flow after an idle disconnect:
         [Ok]/[Try again] -> [Play Now] -> (Connecting...) ->
         [CLICK HERE TO PLAY] -> world. Both disconnect-dialog variants
@@ -2971,9 +3363,12 @@ class GEClient:
         are UNKNOWN without Bridge login evidence and yield False.
         Members-world recovery: an F2P account left on a members world
         shows [Switch World] (``LOGIN_MEMBERS_WORLD``) -> world
-        switcher (``WORLD_SWITCHER``), where F2P world 301's
-        "Trade - Free" row is clicked, then Confirm (max 3 rounds);
-        both clicks use template-verified centres only."""
+        switcher (``WORLD_SWITCHER``), where the configured default
+        world (``cfg.default_world``, default 418) is located by reading
+        the list pages and clicked, then Confirm (max 3 rounds); both
+        clicks use template-verified/measured row centres only.  On the
+        normal login screen the bottom-left world box is checked by OCR
+        and, when it is not the default world, opened to select it."""
         assert self.capture
         # A fresh login session invalidates the old camera-raised flag:
         # the next world frame will re-raise the camera before hovering.
@@ -2986,6 +3381,22 @@ class GEClient:
         state_clicks: dict[str, int] = {}
         seen_login, stable = False, 0
         last_state = State.UNKNOWN
+        # Preferred world selection (main game): login screen world box
+        # check + switcher page scan/select.  Hardcore stays fail-closed.
+        game_mode = str(getattr(getattr(self, "cfg", None),
+                                "game_mode", "main") or "main")
+        world_target = None
+        if game_mode != "hardcore":
+            try:
+                _dw = int(getattr(getattr(self, "cfg", None),
+                                  "default_world", 0) or 0)
+            except (TypeError, ValueError):
+                _dw = 0
+            if 1 <= _dw <= 999:
+                world_target = _dw
+        login_world_selected = bool(world_target is None)
+        login_box_clicks = 0
+        switch_page_clicks = 0
         # Members-world recovery (F2P account left on a members world):
         # [Switch World] click cap, then a select-row -> Confirm local
         # step machine on the world switcher (max 3 full rounds). The
@@ -3061,40 +3472,102 @@ class GEClient:
                 self._settle_sleep(0.8, sigma=0.30, max_factor=2.0)
                 continue
             if state is State.WORLD_SWITCHER:
-                # Hardcore mode must not click the hardcoded main-game
-                # F2P world 301 row; fail closed until a HC world selector
-                # is calibrated/verified.
-                if str(getattr(getattr(self, "cfg", None), "game_mode",
-                               "main")) == "hardcore":
+                # Hardcore mode must not use the main-game world list;
+                # fail closed until a HC world selector is calibrated.
+                if game_mode == "hardcore":
                     print("  !! hardcore mode: refusing world switcher "
-                          "(auto-select world 301 is main game)")
+                          "(default_world is a main-game world)")
                     self.last_relogin_failure_reason = (
                         "hardcore_world_switcher_unsupported")
                     return False
-                # Auto-select F2P world 301 ("Trade - Free" row), then
-                # Confirm - the ONLY two clicks ever made here (never
-                # Misc checkboxes / Back / page arrows). Bounded to 3
-                # full select+confirm rounds per relogin call; the
-                # poll/deadline caps above still bound total work.
                 seen_login, stable = True, 0
                 if switch_rounds >= 3:
                     self.last_relogin_failure_reason = "world_switch_failed"
                     return False
                 if switch_step == "select":
-                    center = _resolve_center(matches, _frame,
-                                             "world_free_row")
-                    if center is None:
+                    if world_target is None:
+                        # Legacy flow when no default world is configured:
+                        # click the template-verified world 301 "Trade - Free"
+                        # row, then Confirm.
+                        center = _resolve_center(matches, _frame,
+                                                 "world_free_row")
+                        if center is None:
+                            self.last_relogin_failure_reason = (
+                                "world_free_row_missing")
+                            return False
+                        print(f"  world switcher: clicking F2P world 301 "
+                              f"row {center} (round {switch_rounds + 1}/3)")
+                        self.click_frame(*center)
+                        if getattr(self.input, "dry_run", True):
+                            self.last_relogin_failure_reason = "dry_run_click"
+                            return False
+                        switch_step = "confirm"
+                        self._settle_sleep(0.5, sigma=0.30, max_factor=2.3)
+                        continue
+                    confirm_center = _resolve_center(matches, _frame,
+                                                     "world_confirm")
+                    rows = {}
+                    if confirm_center is not None:
+                        rows = self._switcher_read_rows(_frame,
+                                                        confirm_center)
+                    tgt = (_world_switcher.find_world(rows, world_target)
+                           if rows else None)
+                    if tgt is None:
+                        if not rows:
+                            print("  !! world switcher page unreadable; "
+                                  "failing closed")
+                            self.last_relogin_failure_reason = (
+                                "world_switcher_unreadable")
+                            return False
+                        vals = list(rows.values())
+                        if world_target > max(vals):
+                            if switch_page_clicks >= 10:
+                                self.last_relogin_failure_reason = (
+                                    "world_page_scan_exhausted")
+                                return False
+                            next_center = self._switcher_next_page_center(
+                                _frame)
+                            if next_center is None:
+                                self.last_relogin_failure_reason = (
+                                    "world_next_page_missing")
+                                return False
+                            print(f"  world switcher: page "
+                                  f"{min(vals)}-{max(vals)} does not contain "
+                                  f"world {world_target}; next page "
+                                  f"{next_center}")
+                            self.click_frame(*next_center)
+                            if getattr(self.input, "dry_run", True):
+                                self.last_relogin_failure_reason = (
+                                    "dry_run_click")
+                                return False
+                            switch_page_clicks += 1
+                            self._settle_sleep(0.5, sigma=0.30, max_factor=2.0)
+                            continue
+                        if world_target < min(vals):
+                            self.last_relogin_failure_reason = (
+                                "world_target_earlier_page")
+                            return False
+                        print(f"  !! world {world_target} not found on page "
+                              f"{min(vals)}-{max(vals)}; failing closed")
                         self.last_relogin_failure_reason = (
-                            "world_free_row_missing")
+                            "world_target_not_found_page")
                         return False
-                    print(f"  world switcher: clicking F2P world 301 "
-                          f"row {center} (round {switch_rounds + 1}/3)")
-                    self.click_frame(*center)
+                    if confirm_center is None:
+                        self.last_relogin_failure_reason = (
+                            "world_confirm_missing")
+                        return False
+                    col, row, _world = tgt
+                    row_pt = _world_switcher.row_click_point(
+                        confirm_center, col, row)
+                    print(f"  world switcher: selecting world {world_target} "
+                          f"(col={col}, row={row}) at {row_pt} "
+                          f"(round {switch_rounds + 1}/3)")
+                    self.click_frame(*row_pt)
                     if getattr(self.input, "dry_run", True):
                         self.last_relogin_failure_reason = "dry_run_click"
                         return False
                     switch_step = "confirm"
-                    self._settle_sleep(0.5, sigma=0.30, max_factor=2.3)
+                    self._settle_sleep(0.4, sigma=0.30, max_factor=2.3)
                     continue
                 center = _resolve_center(matches, _frame, "world_confirm")
                 if center is None:
@@ -3110,7 +3583,33 @@ class GEClient:
                 self._settle_sleep(1.0, sigma=0.30, max_factor=2.0)
                 switch_rounds += 1
                 switch_step = "select"
+                login_world_selected = True
+                switch_page_clicks = 0
                 continue
+            if (state is State.LOGIN_PLAY and not login_world_selected):
+                cur_world = self._read_login_world(_frame)
+                if cur_world == world_target:
+                    login_world_selected = True
+                else:
+                    box_pt = self._login_world_box_center(_frame)
+                    if box_pt is not None and login_box_clicks < 2:
+                        print(f"  login world selector: current={cur_world} "
+                              f"target={world_target}; opening world "
+                              f"switcher at {box_pt}")
+                        self.click_frame(*box_pt)
+                        if getattr(self.input, "dry_run", True):
+                            self.last_relogin_failure_reason = "dry_run_click"
+                            return False
+                        login_box_clicks += 1
+                        self._settle_sleep(0.5, sigma=0.30, max_factor=2.0)
+                        continue
+                    if box_pt is None:
+                        print("  login world selector not found; continuing "
+                              "with current world")
+                    else:
+                        print("  login world selector did not open world "
+                              "switcher; continuing with current world")
+                    login_world_selected = True
             if state in clicks:
                 if state_clicks.get(state.value, 0) >= 4:
                     print(f"  relogin stuck on {state.value} after 4 clicks - "
@@ -4071,6 +4570,8 @@ class GEClient:
         pin_settings_close_attempts = 0
         poll_close_attempts = 0
         dialogue_clicks = 0
+        minimap_walk_clicks = 0
+        minimap_last_dist = None
         # Patient approach window after a verified clerk/booth click:
         # while active the outer loop polls dialogue/GE_OPEN/GE_PIN
         # instead of issuing another world hover click (which would
@@ -4451,6 +4952,88 @@ class GEClient:
                 print("  !! UNKNOWN screen without fresh Bridge login evidence; halting")
                 self.save_failure("ensure_ge_open_unknown_not_logged_in", "bridge not logged-in/fresh", frame=frame)
                 return False
+            # Minimap reorientation: the GE plaza is outlined by white
+            # octagon wall lines on the minimap (icons move/occlude, so
+            # only the lines are used).  When the octagon centre is away
+            # from the player (minimap centre), left-click the minimap
+            # toward it to walk there, then re-observe.  Bounded clicks;
+            # any miss/ambiguity falls back to the existing hover path.
+            try:
+                _ge_found = _minimap.find_ge(frame)
+            except PanicHalt:
+                raise
+            except Exception:
+                _ge_found = None
+            if _ge_found is not None:
+                _ge_oct, _ge_geo = _ge_found
+                _ge_dist = _minimap.octagon_distance(_ge_oct, _ge_geo)
+                _walk_pt = _minimap.minimap_walk_click(_ge_oct, _ge_geo)
+                if (_walk_pt is not None and minimap_walk_clicks < 4
+                        and (minimap_last_dist is None
+                             or _ge_dist < minimap_last_dist - 4.0)):
+                    minimap_walk_clicks += 1
+                    minimap_last_dist = _ge_dist
+                    print(f"  minimap: GE octagon at "
+                          f"({_ge_oct.cx:.0f},{_ge_oct.cy:.0f}) score="
+                          f"{_ge_oct.score:.2f}, offset {_ge_dist:.0f}px; "
+                          f"left-click minimap at {_walk_pt} to walk there")
+                    self.click_frame(int(_walk_pt[0]), int(_walk_pt[1]))
+                    # Let the character walk; stop once the octagon is
+                    # centred near the player, movement stalls, or a
+                    # non-world screen appears.
+                    _walk_deadline = time.monotonic() + 14.0
+                    _last_progress = time.monotonic()
+                    _best_dist = _ge_dist
+                    while time.monotonic() < _walk_deadline:
+                        self._assert_not_panicked()
+                        self._sleep(0.5)
+                        try:
+                            _wfr = self.capture.grab()
+                        except PanicHalt:
+                            raise
+                        except Exception:
+                            _wfr = None
+                        if _wfr is None:
+                            continue
+                        try:
+                            _wst, _wm = self._fast_world_or_dialogue_state(_wfr)
+                        except PanicHalt:
+                            raise
+                        except Exception:
+                            _wst, _wm = State.UNKNOWN, {}
+                        if _wst is not State.UNKNOWN:
+                            break
+                        try:
+                            _wfound = _minimap.find_ge(_wfr)
+                        except PanicHalt:
+                            raise
+                        except Exception:
+                            _wfound = None
+                        if _wfound is None:
+                            continue
+                        _woct, _wgeo = _wfound
+                        _wd = _minimap.octagon_distance(_woct, _wgeo)
+                        if _wd <= _minimap.STOP_RADIUS:
+                            print(f"  minimap: reached GE area "
+                                  f"(octagon offset {_wd:.0f}px)")
+                            break
+                        if _wd < _best_dist - 4.0:
+                            _best_dist = _wd
+                            _last_progress = time.monotonic()
+                        elif time.monotonic() - _last_progress > 2.5:
+                            break
+                    _hover_deadline = time.monotonic() + 6.0
+                    continue
+                elif (_walk_pt is not None
+                      and minimap_walk_clicks > 0
+                      and minimap_last_dist is not None
+                      and _ge_dist >= minimap_last_dist - 4.0):
+                    # Minimap click produced no progress; proceed with
+                    # the existing hover search rather than clicking in
+                    # place (once-only message per call).
+                    if minimap_walk_clicks == 1 or minimap_walk_clicks == 4:
+                        print("  minimap: GE octagon visible but walking "
+                              "made no progress; falling back to hover search")
             # First world entry / post-relogin: hold Up to raise the
             # camera pitch to top-down before searching for the GE booth.
             # Re-grab once after the key hold so candidate geometry uses
@@ -5154,10 +5737,13 @@ class GEClient:
                     glyphs, expected, templates, "prefill_field")
                 if ok:
                     return True
-                if len(glyphs) != len(expected):
-                    # Digit-count mismatch is conclusive: no WinRT
-                    # subprocess spent on a field that cannot match.
-                    return False
+                # Prefill skip is an optimization only: a strict glyph
+                # mismatch returns False and the existing entry path
+                # types the value (then verify_setup_entry/total/name
+                # gates still run before Confirm). Do NOT spawn the slow
+                # WinRT PowerShell fallback here -- live trace showed
+                # 1-7s stalls on every non-prefilled price field.
+                return False
             _box = self._field_value_box(frame, cx, cy, bool(is_price))
             if _box is None:
                 return False
@@ -5372,13 +5958,154 @@ class GEClient:
         except Exception:
             pass
 
+    @staticmethod
+    def _entry_typed_text(label: str, value: int) -> str:
+        """Text to type into an entry prompt.  OSRS number prompts accept a
+        trailing ``k`` for thousands; use it for exact-thousand quantities
+        when it is shorter (e.g. 13000 -> 13k), keeping full digits for
+        prices and non-multiples."""
+        try:
+            v = int(value)
+        except (TypeError, ValueError):
+            return str(value)
+        if label == "quantity" and v >= 1000 and v % 1000 == 0:
+            short = f"{v // 1000}k"
+            if len(short) < len(str(v)):
+                return short
+        return str(v)
+
+    def _field_strict_matches(self, frame, cx, cy, is_price, value,
+                              templates=None) -> bool:
+        """Strict glyph-only field equality (no WinRT fallback)."""
+        try:
+            if frame is None or not self._is_strict_int(value) or value < 0:
+                return False
+            templates = (templates if templates is not None
+                         else self._setup_digit_templates())
+            if not self._templates_cover_all_digits(templates):
+                return False
+            glyphs = self._field_digit_glyphs(frame, cx, cy, bool(is_price))
+            ok, _detail = self._verify_glyphs_strict(
+                glyphs, str(value), templates, "prefill_field")
+            return bool(ok)
+        except PanicHalt:
+            raise
+        except Exception:
+            return False
+
+    def _prefilled_price_arrow_plan(self, frame, price) -> tuple | None:
+        """Return ``(arrow_button, clicks)`` when the setup price field
+        already visibly holds a value within ``SETUP_PRICE_ARROW_MAX_CLICKS``
+        gp of ``price``; else None. Strict glyph read only; fail-closed
+        on unreadable/ambiguous frames (caller falls back to prompt
+        typing). Clicking the field's +/- arrow is much less visible
+        churn than opening the price prompt and retyping for a 1-2 gp
+        difference from the default populated price."""
+        try:
+            if (frame is None or not self._is_strict_int(price)
+                    or price <= 0
+                    or getattr(self.input, "dry_run", True)):
+                return None
+            templates = self._setup_digit_templates()
+            if not self._templates_cover_all_digits(templates):
+                return None
+            matches = []
+            for delta in range(1, SETUP_PRICE_ARROW_MAX_CLICKS + 1):
+                lower = price - delta
+                if lower > 0 and self._field_strict_matches(
+                        frame, PRICE_FIELD[0], PRICE_FIELD[1], True,
+                        lower, templates):
+                    matches.append((PRICE_PLUS_BTN, delta))
+                upper = price + delta
+                if self._field_strict_matches(
+                        frame, PRICE_FIELD[0], PRICE_FIELD[1], True,
+                        upper, templates):
+                    matches.append((PRICE_MINUS_BTN, delta))
+        except PanicHalt:
+            raise
+        except Exception:
+            return None
+        if len(matches) != 1:
+            return None
+        return matches[0]
+
+    def _wait_for_setup_price(self, value, timeout_s: float = 1.5) -> bool:
+        """Poll fresh frames until the setup price field strictly reads
+        ``value``. Dry-run returns True; fail-closed on timeout."""
+        if getattr(self.input, "dry_run", True):
+            return True
+        try:
+            templates = self._setup_digit_templates()
+            if not self._templates_cover_all_digits(templates):
+                return False
+        except PanicHalt:
+            raise
+        except Exception:
+            return False
+        deadline = time.monotonic() + float(timeout_s)
+        max_polls = max(4, int(float(timeout_s) / 0.08) + 2)
+        for _ in range(max_polls):
+            self._assert_not_panicked()
+            try:
+                frame = self.capture.grab()
+            except PanicHalt:
+                raise
+            except Exception:
+                frame = None
+            if frame is not None and self._field_strict_matches(
+                    frame, PRICE_FIELD[0], PRICE_FIELD[1], True,
+                    value, templates):
+                return True
+            now = time.monotonic()
+            if now >= deadline:
+                break
+            self._sleep(min(0.08, max(0.0, deadline - now)))
+        return False
+
+    def _adjust_price_with_arrows(self, button, clicks: int,
+                                  price: int) -> bool:
+        """Click the setup price -/+ arrow ``clicks`` times, waiting after
+        each click for the field to strictly read the expected
+        intermediate/final value. Returns False on any readback miss so
+        the caller falls back to the normal prompt-entry path (which
+        overwrites the field anyway). Never runs in dry-run."""
+        if getattr(self.input, "dry_run", True):
+            return False
+        if button not in (PRICE_MINUS_BTN, PRICE_PLUS_BTN):
+            return False
+        if (not self._is_strict_int(clicks)
+                or not self._is_strict_int(price) or price <= 0):
+            return False
+        if clicks < 1 or clicks > SETUP_PRICE_ARROW_MAX_CLICKS:
+            return False
+        direction = 1 if button == PRICE_PLUS_BTN else -1
+        try:
+            for idx in range(clicks):
+                self._assert_not_panicked()
+                self._click_frame_verified(button[0], button[1])
+                expected = price - (clicks - 1 - idx) * direction
+                if not self._wait_for_setup_price(expected):
+                    print(f"  !! price arrow readback missed expected "
+                          f"{expected}")
+                    return False
+                if idx + 1 < clicks:
+                    self._settle_sleep(0.12, sigma=0.25, max_factor=2.0)
+            return True
+        except PanicHalt:
+            raise
+        except Exception:
+            return False
+
     def _set_qty_price(self, quantity: int | None, price: int,
                        qty_wait: State | None = State.GE_ENTRY) -> bool:
         """Quantity then price via the '...' buttons. Quantity opens chatbox
         entry for both buy ("...wish to buy?") and sell ("...wish to sell?")
         - both templated -> GE_ENTRY; always wait for it before typing.
         Price opens a floating 'Enter price' box (verified live): its label
-        lingers afterwards, so it is not a state template - pause instead."""
+        lingers afterwards, so it is not a state template - pause instead.
+        When a field is already prefilled with the requested value it is
+        skipped; when the price is within a couple gp of the prefilled
+        value the setup +/- arrow buttons adjust it instead of retyping."""
         steps = []
         if quantity is not None:
             steps.append(("quantity", QTY_MORE_BTN, quantity, qty_wait,
@@ -5409,6 +6136,25 @@ class GEClient:
                     print(f"  {label} already {value} - skipping entry")
                     self._ui_event("ENTRY", f"{label} prefilled={value} -> skip")
                     continue
+                if is_price and _pf is not None:
+                    _plan = self._prefilled_price_arrow_plan(_pf, value)
+                    if _plan is not None:
+                        _btn, _clicks = _plan
+                        _sign = "+" if _btn == PRICE_PLUS_BTN else "-"
+                        if self._adjust_price_with_arrows(
+                                _btn, _clicks, value):
+                            print(f"  price {value} prefilled within "
+                                  f"{_clicks} click(s) - using {_sign} arrow "
+                                  f"x{_clicks}")
+                            self._ui_event(
+                                "ENTRY",
+                                f"price prefilled near={value} -> "
+                                f"{_sign} arrow x{_clicks}")
+                            continue
+                        self._ui_event(
+                            "ENTRY",
+                            f"price arrow {_sign} x{_clicks} failed readback; "
+                            f"typing {value}")
                 self._ui_event("ENTRY", f"{label} prefilled check miss; will type {value}")
             self._click_frame_verified(fx, fy)
             frame_p = None
@@ -5476,19 +6222,24 @@ class GEClient:
                     self.save_failure("qty_prompt_lost_after_backspace", label,
                                       frame=_post_frame)
                     return False
-            print(f"  type {label}={value} + Enter (digit-by-digit)")
-            self._ui_event("ENTRY", f"typing {label}={value}")
+            _typed_text = self._entry_typed_text(label, value)
+            if _typed_text != str(value):
+                print(f"  type {label}={value} as {_typed_text!r} + Enter")
+                self._ui_event("ENTRY", f"typing {label}={value} as {_typed_text}")
+            else:
+                print(f"  type {label}={value} + Enter (digit-by-digit)")
+                self._ui_event("ENTRY", f"typing {label}={value}")
             # Digits at a controlled ~0.10s period (fast sender includes
             # its hold inside the period); fallback keeps per-digit typing
             # + pause -- never a blind burst (2100 -> 1 seen live).
             _digits = getattr(self.input, "type_digits", None)
             if callable(_digits):
                 try:
-                    _digits(str(value), SETUP_ENTRY_KEY_SLEEP_S)
+                    _digits(_typed_text, SETUP_ENTRY_KEY_SLEEP_S)
                 except TypeError:
-                    _digits(str(value))
+                    _digits(_typed_text)
             else:
-                for ch in str(value):
+                for ch in _typed_text:
                     self.input.type_text(ch)
                     if not getattr(self.input, "dry_run", True):
                         self._sleep(SETUP_ENTRY_KEY_SLEEP_S)
@@ -5630,9 +6381,13 @@ class GEClient:
         ``max(cash_buffer_gp, min_cash_buffer_gp, ceil(5%*I), 100k)``
         with I = liquid coins + reserved unfilled buy gp + non-coin
         inventory stack value at Bridge guide prices (a conservative
-        estimate), per-item cap min(25%*I, per_item_cap_gp), total exposure
-        <= 50% I awake / 45% I afk / 40% I sleep, and the 4h buy limit including
-        reservations synced from current Bridge offers into the ledger.
+        estimate), per-item cap min(25%*I, per_item_cap_gp) (sleep uses
+        sleep_per_item_cap_gp), total exposure <= 50% I awake / 45% I afk /
+        40% I sleep, and the 4h buy limit including reservations synced from
+        current Bridge offers into the ledger.  Sleep buys may exceed the
+        single 4h remaining allowance by drawing on additional full limit
+        windows up to sleep_buy_limit_windows (default 3 = 12h); awake/afk
+        stay strictly single-window.
         ``self.before_buy_confirm`` (if set) runs LAST. Any exception or
         ambiguity returns (False, reason)."""
         try:
@@ -5726,9 +6481,12 @@ class GEClient:
         if total > coins - buffer_gp:
             return False, (f"order {total:,}gp exceeds liquid coins {coins:,}gp "
                            f"minus dynamic buffer {buffer_gp:,}gp (equity={equity:,})")
+        _cap_gp = (int(getattr(self.cfg, "sleep_per_item_cap_gp", 4_000_000) or 4_000_000)
+                   if sleep_mode
+                   else int(getattr(self.cfg, "per_item_cap_gp", 1_000_000) or 1_000_000))
         per_item_cap = int(min(
             float(getattr(self.cfg, "per_item_cap_frac", 0.25) or 0.25) * equity,
-            int(getattr(self.cfg, "per_item_cap_gp", 1_000_000) or 1_000_000)))
+            _cap_gp))
         if same_item_gp + total > per_item_cap:
             return False, (f"per-item exposure {same_item_gp + total:,}gp exceeds "
                            f"cap {per_item_cap:,}gp (per-item cap, equity={equity:,})")
@@ -5802,7 +6560,21 @@ class GEClient:
             remaining = int(remaining)
         finally:
             ledger.close()
-        if remaining < quantity:
+        _limit_allowance = remaining
+        if sleep_mode:
+            _cap_fn = getattr(self.cfg, "sleep_buy_limit_capacity", None)
+            if callable(_cap_fn):
+                _limit_allowance = int(_cap_fn(remaining, limit))
+            else:
+                _windows = max(1, int(getattr(
+                    self.cfg, "sleep_buy_limit_windows", 3) or 1))
+                _limit_allowance = max(0, remaining) + (_windows - 1) * int(limit)
+        if _limit_allowance < quantity:
+            if sleep_mode:
+                return False, (f"buy limit: sleep remaining {_limit_allowance} across "
+                               f"{int(getattr(self.cfg, 'sleep_buy_limit_windows', 3) or 3)} "
+                               f"windows ({remaining} current of {limit}) for item "
+                               f"{item_id} < quantity {quantity}")
             return False, (f"buy limit: remaining {remaining} of {limit} for item "
                            f"{item_id} < quantity {quantity}")
         # One open position per item/family on the low-level manual path:
@@ -5882,11 +6654,13 @@ class GEClient:
             if frame is None or getattr(frame, "shape", None) is None \
                     or len(frame.shape) < 3:
                 return None
-            # Full-frame find (no ROI): a long typed query re-centers
-            # the whole prompt line LEFT of the detect ROI's x1=235
-            # (canary #2: "Adamant platelegs" prompt starts ~x190), so
-            # an ROI-bounded find misses the template entirely.
-            m = self.vision.find(frame, "ge_search_prompt")
+            # The chatbox prompt ROI spans the full width x=0..920
+            # (upgraded from the old x1=235 bound after canary #2 where
+            # "Adamant platelegs" re-centered left of x=235). Bounding
+            # the template search here avoids a ~1s full-frame scan.
+            m = self.vision.find(
+                frame, "ge_search_prompt",
+                roi=DETECT_SEARCH_ROIS.get("ge_search_prompt"))
             if m is None:
                 return None
             from . import ocr as _ocr_mod
@@ -6042,7 +6816,9 @@ class GEClient:
             if frame is None or getattr(frame, "shape", None) is None \
                     or len(frame.shape) < 3 or not str(expected_name or "").strip():
                 return False
-            m = self.vision.find(frame, "ge_search_prompt")
+            m = self.vision.find(
+                frame, "ge_search_prompt",
+                roi=DETECT_SEARCH_ROIS.get("ge_search_prompt"))
             if m is None:
                 return False
             img = frame[:, :, :3]
@@ -6165,12 +6941,11 @@ class GEClient:
             if st is State.GE_SEARCH and isinstance(mm, dict) \
                     and mm.get("ge_search_prompt") is not None:
                 return True
-            # Full-frame fallback: a long typed query re-centers the
-            # prompt left of the detect ROI, so detect() itself can
-            # miss GE_SEARCH (canary #2). The prompt template's
-            # presence on a fresh frame is the gate either way.
+            # Wide chatbox-ROI fallback (x=0..920 covers re-centered
+            # long queries; avoids a full-frame template scan).
             return self.vision.find(
-                fresh, "ge_search_prompt") is not None
+                fresh, "ge_search_prompt",
+                roi=DETECT_SEARCH_ROIS.get("ge_search_prompt")) is not None
         except PanicHalt:
             raise
         except Exception:
@@ -6578,32 +7353,41 @@ class GEClient:
                     # Bones-vs-Monkey by icon alone.
                     expected_name = self._expected_item_name(
                         item_id, provided=item_name)
-                    label_matches = self._ocr_find_label_matches(
-                        frame_s2, expected_name, list(shortlist2))
-                    label_matches = [i for i in (label_matches or [])
-                                       if i in shortlist2]
-                    self._ui_event(
-                        "SEARCH_LABEL_TIEBREAK",
-                        f"expected={expected_name!r} shortlist={shortlist2} matches={label_matches}",
-                        frame="shortlist")
-                    if len(label_matches) == 1:
-                        selected_idx = label_matches[0]
-                    elif len(label_matches) > 1:
-                        print(f"  !! ambiguous OCR labels {label_matches} for "
-                              f"{expected_name!r} in shortlist {shortlist2} - refusing")
-                        self.save_failure("buy_search_label_ambiguous",
-                                          f"{expected_name!r} -> {label_matches}")
-                        self._recover_from_search_failure()
-                        return self._refuse_setup("search_label_ambiguous")
-                    elif len(shortlist2) == 1:
+                    if len(shortlist2) == 1:
+                        # Single icon candidate is already the fallback
+                        # selection below; skip the external WinRT label
+                        # OCR that cost 4-5s per live search. Setup-name
+                        # OCR still gates Confirm.
                         selected_idx = shortlist2[0]
+                        self._ui_event(
+                            "SEARCH_LABEL_TIEBREAK",
+                            f"single shortlist={shortlist2} -> direct",
+                            frame="shortlist")
                     else:
-                        print(f"  !! OCR label tie-break found no match for "
-                              f"{expected_name!r} among lookalikes {shortlist2} - refusing")
-                        self.save_failure("buy_search_label_unresolved",
-                                          f"{expected_name!r} shortlist={shortlist2}")
-                        self._recover_from_search_failure()
-                        return self._refuse_setup("search_label_unresolved")
+                        label_matches = self._ocr_find_label_matches(
+                            frame_s2, expected_name, list(shortlist2))
+                        label_matches = [i for i in (label_matches or [])
+                                           if i in shortlist2]
+                        self._ui_event(
+                            "SEARCH_LABEL_TIEBREAK",
+                            f"expected={expected_name!r} shortlist={shortlist2} matches={label_matches}",
+                            frame="shortlist")
+                        if len(label_matches) == 1:
+                            selected_idx = label_matches[0]
+                        elif len(label_matches) > 1:
+                            print(f"  !! ambiguous OCR labels {label_matches} for "
+                                  f"{expected_name!r} in shortlist {shortlist2} - refusing")
+                            self.save_failure("buy_search_label_ambiguous",
+                                              f"{expected_name!r} -> {label_matches}")
+                            self._recover_from_search_failure()
+                            return self._refuse_setup("search_label_ambiguous")
+                        else:
+                            print(f"  !! OCR label tie-break found no match for "
+                                  f"{expected_name!r} among lookalikes {shortlist2} - refusing")
+                            self.save_failure("buy_search_label_unresolved",
+                                              f"{expected_name!r} shortlist={shortlist2}")
+                            self._recover_from_search_failure()
+                            return self._refuse_setup("search_label_unresolved")
                 elif len(shortlist2) == 1:
                     selected_idx = shortlist2[0]
                 elif result_index in shortlist2:

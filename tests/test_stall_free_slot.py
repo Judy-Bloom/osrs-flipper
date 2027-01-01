@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_supervisor_safety import (  # noqa: E402
     SupervisorSafetyTest, cand, offer, NOW_MS,
 )
+from flipper.ge import State  # noqa: E402
 
 _Parent = SupervisorSafetyTest
 
@@ -203,6 +204,22 @@ class StallFreeSlotTest(_Fixture, unittest.TestCase):
         self.assertIsNotNone(backoff)
         self.assertGreater(float(backoff), time.time())
 
+    def test_no_cancel_click_failure_uses_short_retry_backoff(self):
+        sup = self.make_sup(dry=False, candidates=[])
+        self._invalid_buy_prices()
+        o = self._seed(sup)
+        sup.client.abort_result = State.UNKNOWN
+        sup.client.last_abort_no_cancel = True
+        sup._verify_empty_after_abort = lambda *a, **kw: (False, self.state)
+        out = sup._stall_actions([o])
+        self.assertTrue(any("NOT verified" in a for a in out), out)
+        backoff = sup.ledger.kv_get(
+            sup._stall_backoff_key(0, str(o["placedAt"])))
+        self.assertIsNotNone(backoff)
+        delta = float(backoff) - time.time()
+        self.assertGreater(delta, 40.0)
+        self.assertLess(delta, 80.0)
+
     def test_partial_fill_invalid_buy_held_at_basis(self):
         sup = self.make_sup(dry=False, candidates=[])
         self._invalid_buy_prices()
@@ -307,7 +324,7 @@ class StallFreeSlotTest(_Fixture, unittest.TestCase):
         self.assertTrue(any("re-quoted" in a for a in out), out)
         buys = sup.client.find("setup_buy_offer")
         self.assertEqual(len(buys), 1)
-        self.assertEqual(buys[0]["args"][2], 480)
+        self.assertEqual(buys[0]["args"][2], 476)
         self.assertEqual(sup.ledger.reprice_count(sup.account, 0, o["placedAt"]), 1)
 
     def test_offmarket_zero_fill_no_target_cancel_collect_short_cooldown(self):

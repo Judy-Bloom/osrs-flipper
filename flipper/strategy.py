@@ -43,7 +43,48 @@ from .modes import normalize_mode
 from .prices import ItemMapping, Latest, FiveMin
 from .seasonality import bucket_spike_sides, fills_quantile
 
-__all__ = ["Candidate", "rank", "quote", "side_is_fresh", "fresh_side_price"]
+__all__ = ["Candidate", "rank", "quote", "side_is_fresh", "fresh_side_price",
+           "human_buy_qty"]
+
+
+def human_buy_qty(qty: int) -> int:
+    """Round a buy quantity DOWN to a human-friendly, easy-to-type amount.
+
+    Normal players type round numbers or repeated-digit amounts (1200,
+    2500, 3333, 777) instead of exact cap-derived values like 1217 or
+    1968.  Never rounds up and never exceeds the caller's cap:
+      * >= 100 -> 2 significant digits (1217->1200, 1968->1900,
+        493->490, 2575->2500)
+      * 10..99 -> multiple of 5 (17->15, 71->70)
+      * < 10 unchanged (probe/small orders keep exact quantity)
+    A repeated-digit number <= qty (e.g. 3333, 1111, 777, 44) is also a
+    candidate; the largest nice value <= qty wins (so a cap of 3390
+    becomes 3333 rather than 3300).  Values <= 0 pass through unchanged
+    so existing fail-closed sizing checks still run.
+    """
+    try:
+        n = int(qty)
+    except (TypeError, ValueError):
+        return qty
+    if n <= 0:
+        return n
+    if n < 10:
+        return n
+    if n < 100:
+        step = 5
+    else:
+        # Two significant digits at this magnitude.
+        step = 10 ** (len(str(n)) - 2)
+    rounded = (n // step) * step
+    repeated = 0
+    digits = len(str(n))
+    for length in range(2, digits + 1):
+        for d in range(1, 10):
+            cand = int(str(d) * length)
+            if cand <= n and cand > repeated:
+                repeated = cand
+    nice = max(rounded, repeated)
+    return nice if nice > 0 else n
 
 
 @dataclass
@@ -457,9 +498,13 @@ def rank(mapping: dict[int, ItemMapping], latest: dict[int, Latest],
         return []
     capital = float(capital)
     committed = float(committed_gp or 0)
+    _per_item_gp_cap = (
+        float(_cfg_get(cfg, "sleep_per_item_cap_gp", default=4_000_000))
+        if sleep else
+        float(_cfg_get(cfg, "per_item_cap_gp", default=1_000_000)))
     per_item_cap = min(
         float(_cfg_get(cfg, "per_item_cap_frac", default=0.25)) * capital,
-        float(_cfg_get(cfg, "per_item_cap_gp", default=1_000_000)))
+        _per_item_gp_cap)
     if sleep:
         exposure_frac = float(_cfg_get(
             cfg, "exposure_frac_sleep", default=0.40))
@@ -565,7 +610,8 @@ def rank(mapping: dict[int, ItemMapping], latest: dict[int, Latest],
     overhead_h = float(_cfg_get(cfg, "overhead_h", default=0.08))
     share_join = float(_cfg_get(cfg, "share_join", "assumed_queue_share", default=0.10))
     if sleep:
-        share_penny = float(_cfg_get(cfg, "share_penny_sleep", default=0.15))
+        share_join = float(_cfg_get(cfg, "sleep_queue_share", default=0.25))
+        share_penny = float(_cfg_get(cfg, "share_penny_sleep", default=0.25))
     elif afk:
         share_penny = float(_cfg_get(cfg, "share_penny_afk", default=0.20))
     else:
@@ -869,6 +915,16 @@ def rank(mapping: dict[int, ItemMapping], latest: dict[int, Latest],
                     except TypeError:
                         bought = int(bought_in_window(item_id) or 0)
                 remaining = limit - bought
+            if sleep:
+                # Sleep buys may rest across multiple 4h buy-limit windows
+                # (12h unattended): remaining current-window allowance plus
+                # full capacity for each additional window.
+                try:
+                    _lim_cap = int(_cfg_get(cfg, "sleep_buy_limit_windows",
+                                            default=3) or 1)
+                except (TypeError, ValueError):
+                    _lim_cap = 3
+                remaining = max(0, int(remaining)) + max(0, _lim_cap - 1) * limit
             if remaining <= 0:
                 continue
 
@@ -906,7 +962,7 @@ def rank(mapping: dict[int, ItemMapping], latest: dict[int, Latest],
             cap = _stage_cap(stage_value, cfg)
             if cap is not None:
                 caps.append(cap)
-        qty = min(caps)
+        qty = human_buy_qty(min(caps))
         if qty <= 0:
             continue
         order_value = qty * buy_price
@@ -930,7 +986,11 @@ def rank(mapping: dict[int, ItemMapping], latest: dict[int, Latest],
         effective_projected = projected - stack_cost_gp
         rate_h = qty / cycle_h if cycle_h > 0 else 0.0
         if remaining is not None:
-            rate_h = min(rate_h, remaining / 4.0)
+            # Sleep orders may span several 4h limit windows, but actual
+            # purchase velocity is still bounded by one limit per 4h.
+            _rate_cap = ((limit / 4.0) if (sleep and limit)
+                         else (remaining / 4.0))
+            rate_h = min(rate_h, _rate_cap)
         e_gph = rate_h * margin - (stack_cost_gp / cycle_h if cycle_h > 0 else 0.0)
         e_roi_h = e_gph / order_value if order_value > 0 else 0.0
         # Minimum cycle profit (awake ramp trades below stage 3 exempt;

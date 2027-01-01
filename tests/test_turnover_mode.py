@@ -45,15 +45,15 @@ class TurnoverDefaultsTest(unittest.TestCase):
         self.assertFalse(cfg.patient_sell_enabled)
         self.assertFalse(cfg.patient_bid_enabled)
         self.assertFalse(cfg.patient_bid_relaxed_enabled)
-        self.assertEqual(cfg.min_margin_pct_awake, 2.5)
+        self.assertEqual(cfg.min_margin_pct_awake, 2.0)
         self.assertEqual(cfg.min_cycle_profit_awake, 2_000)
 
-    def test_margin_floor_is_two_gp_or_2_5pct(self):
+    def test_margin_floor_is_two_gp_or_2_pct(self):
         cfg = Config()
         self.assertEqual(required_margin_gp(29, "awake", cfg), 2)
         self.assertEqual(required_margin_gp(30, "awake", cfg), 2)
-        self.assertEqual(required_margin_gp(500, "awake", cfg), 13)
-        self.assertEqual(required_margin_gp(1000, "awake", cfg), 25)
+        self.assertEqual(required_margin_gp(500, "awake", cfg), 10)
+        self.assertEqual(required_margin_gp(1000, "awake", cfg), 20)
 
 
 class LowTicketQuoteTest(unittest.TestCase):
@@ -204,10 +204,136 @@ class FreshSellFallbackTest(unittest.TestCase):
             "reconcileFixes": 0, "overflowed": False, "pending": 0,
         }
         self.sup._health_baseline = dict(state["health"], writeFailures=2)
-        self.sup._now = lambda: 1000.0
+        t = {"now": 1000.0}
+        self.sup._now = lambda: t["now"]
         self.assertFalse(self.sup._maybe_rebaseline_stable_health(state))
+        # Continuous eligible observations every 10s keep the window alive.
+        for ts in (1010.0, 1020.0, 1030.0, 1040.0, 1050.0):
+            t["now"] = ts
+            self.assertFalse(self.sup._maybe_rebaseline_stable_health(state))
+        t["now"] = 1060.0
+        self.assertTrue(self.sup._maybe_rebaseline_stable_health(state))
+        self.assertEqual(self.sup._health_baseline["writeFailures"], 3)
+        self.assertEqual(self.sup._trust_errors(state), [])
+
+    def test_spike_stable_during_afk_wait_rebaselines_without_extra_60s(self):
+        # Regression (2026-12-30): a one-off writeFailures increment
+        # happened while the daemon was in AFK wait (watchdog polls read
+        # the state every 1.5s). After an AFK->ACTIVE switch the 60s
+        # stable-health timer restarted from the first cycle and left
+        # the bot stuck on 'untrusted - skipping cycle actions' instead
+        # of relogging. Stability observed during the wait must count.
+        state = trusted_state()
+        state["health"] = {
+            "since": "2026-12-26T20:37:45.236Z", "eventsWritten": 10,
+            "writeFailures": 3, "readFailures": 0, "anomalies": 0,
+            "reconcileFixes": 0, "overflowed": False, "pending": 0,
+        }
+        self.sup._health_baseline = dict(state["health"], writeFailures=2)
+        t = {"now": 1000.0}
+        self.sup._now = lambda: t["now"]
+        for i in range(41):  # 0..60s in 1.5s watchdog polls
+            t["now"] = 1000.0 + i * 1.5
+            self.sup._note_health_observation(state)
+        t["now"] = 1061.0
+        # First full cycle after the mode switch: already unchanged 61s.
+        self.assertTrue(self.sup._maybe_rebaseline_stable_health(state))
+        self.assertEqual(self.sup._health_baseline["writeFailures"], 3)
+        self.assertEqual(self.sup._trust_errors(state), [])
+
+    def test_identical_signature_across_observation_gap_does_not_rebaseline(self):
+        state = trusted_state()
+        state["health"] = {
+            "since": "2026-12-26T20:37:45.236Z", "eventsWritten": 10,
+            "writeFailures": 3, "readFailures": 0, "anomalies": 0,
+            "reconcileFixes": 0, "overflowed": False, "pending": 0,
+        }
+        self.sup._health_baseline = dict(state["health"], writeFailures=2)
+        t = {"now": 2000.0}
+        self.sup._now = lambda: t["now"]
+        self.sup._note_health_observation(state)
+        # 61s with no observations: the gap resets continuity.
+        t["now"] = 2061.0
         self.assertFalse(self.sup._maybe_rebaseline_stable_health(state))
-        self.sup._now = lambda: 1060.0
+        t["now"] = 2070.0
+        self.assertFalse(self.sup._maybe_rebaseline_stable_health(state))
+
+    def test_ineligible_health_read_resets_observation_window(self):
+        state = trusted_state()
+        state["health"] = {
+            "since": "2026-12-26T20:37:45.236Z", "eventsWritten": 10,
+            "writeFailures": 3, "readFailures": 0, "anomalies": 0,
+            "reconcileFixes": 0, "overflowed": False, "pending": 0,
+        }
+        self.sup._health_baseline = dict(state["health"], writeFailures=2)
+        t = {"now": 3000.0}
+        self.sup._now = lambda: t["now"]
+        for i in range(20):
+            t["now"] = 3000.0 + i * 2.0
+            self.sup._note_health_observation(state)
+        bad = dict(state, health=dict(state["health"], pending=1))
+        t["now"] = 3040.0
+        self.sup._note_health_observation(bad)
+        self.assertIsNone(self.sup._health_obs_since)
+        for ts in range(3042, 3063, 2):
+            t["now"] = float(ts)
+            self.sup._note_health_observation(state)
+        # Window restarted at 3042, not at 3000 -> not yet 60s at 3062.
+        t["now"] = 3062.0
+        self.assertFalse(self.sup._maybe_rebaseline_stable_health(state))
+        for ts in range(3064, 3103, 2):
+            t["now"] = float(ts)
+            self.sup._note_health_observation(state)
+        t["now"] = 3103.0
+        self.assertTrue(self.sup._maybe_rebaseline_stable_health(state))
+
+    def test_freshly_observed_spike_still_needs_full_60s(self):
+        state = trusted_state()
+        state["health"] = {
+            "since": "2026-12-26T20:37:45.236Z", "eventsWritten": 10,
+            "writeFailures": 3, "readFailures": 0, "anomalies": 0,
+            "reconcileFixes": 0, "overflowed": False, "pending": 0,
+        }
+        self.sup._health_baseline = dict(state["health"], writeFailures=2)
+        t = {"now": 4000.0}
+        self.sup._now = lambda: t["now"]
+        self.assertFalse(self.sup._maybe_rebaseline_stable_health(state))
+        for i in range(1, 60, 2):
+            t["now"] = 4000.0 + i
+            self.assertFalse(self.sup._maybe_rebaseline_stable_health(state))
+        t["now"] = 4060.0
+        self.assertTrue(self.sup._maybe_rebaseline_stable_health(state))
+
+    def test_advancing_clock_rebaselines_stable_health_spike(self):
+        # Regression (2026-12-31): _maybe_rebaseline_stable_health captured
+        # `now` BEFORE _note_health_observation stamped obs_last with a
+        # slightly later self._now(). On a real advancing clock that made
+        # `now < obs_last` true every cycle, resetting the spike timer and
+        # leaving the live daemon stuck on a one-off writeFailures spike.
+        state = trusted_state()
+        state["health"] = {
+            "since": "2026-12-26T20:37:45.236Z", "eventsWritten": 10,
+            "writeFailures": 3, "readFailures": 0, "anomalies": 0,
+            "reconcileFixes": 0, "overflowed": False, "pending": 0,
+        }
+        self.sup._health_baseline = dict(state["health"], writeFailures=2)
+
+        class AdvancingClock:
+            def __init__(self):
+                self.t = 5000.0
+
+            def __call__(self):
+                self.t += 0.001  # every call advances, like time.time()
+                return self.t
+
+        clock = AdvancingClock()
+        self.sup._now = clock
+        # 36 calls * 1.6s = 57.6s of continuous unchanged observations.
+        for _ in range(36):
+            clock.t += 1.6
+            self.assertFalse(self.sup._maybe_rebaseline_stable_health(state))
+        # After >60s since first observation, rebaseline succeeds.
+        clock.t += 4.0
         self.assertTrue(self.sup._maybe_rebaseline_stable_health(state))
         self.assertEqual(self.sup._health_baseline["writeFailures"], 3)
         self.assertEqual(self.sup._trust_errors(state), [])
@@ -249,9 +375,13 @@ class FreshSellFallbackTest(unittest.TestCase):
             1440, 544, 149, include_held_buffer=False))
         self.assertTrue(self.sup._sell_price_clears_fifo_basis(
             1440, 567, 149, include_held_buffer=False))
-        # Uncovered quantity defers to existing gates (no false block).
+        # Mixed/tracked quantity beyond open-lot coverage fails closed
+        # (no partial-basis sale of extra untracked units).
         self.assertIsNone(self.sup._fifo_worst_unit_cost(1440, 181))
-        self.assertTrue(self.sup._sell_price_clears_fifo_basis(1440, 544, 181))
+        self.assertFalse(self.sup._sell_price_clears_fifo_basis(1440, 544, 181))
+        # Completely untracked legacy item (no open lots, no held lots)
+        # still defers to the existing gates.
+        self.assertTrue(self.sup._sell_price_clears_fifo_basis(9999, 544, 10))
 
     def test_fifo_worst_basis_drops_after_old_lot_consumed(self):
         now = int(time.time())

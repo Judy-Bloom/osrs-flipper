@@ -1552,16 +1552,20 @@ class InputController:
                 self.interruptible_sleep(float(interval_s))
 
     def type_digits(self, text: str, char_interval_s: float = 0.10) -> None:
-        """Type ASCII digits at a deterministic ``char_interval_s`` period.
+        """Type ASCII digits (with an optional trailing ``k`` suffix) at a
+        deterministic ``char_interval_s`` period.
 
-        Each digit: key-down, ~12ms hold, key-up (always released in a
+        Each character: key-down, ~12ms hold, key-up (always released in a
         ``finally``, even on PanicHalt), then sleep the remainder of the
         period. Foreground verified once before the first digit; panic
-        and Ctrl/Alt state gate the burst start, panic checked per digit.
+        and Ctrl/Alt state gate the burst start, panic checked per char.
         """
         text = str(text)
-        if not text or not text.isdigit():
-            raise ValueError(f"type_digits requires non-empty digits, got {text!r}")
+        _valid_k = (len(text) > 1 and text[:-1].isdigit()
+                    and text[-1] in ("k", "K"))
+        if not text or not (text.isdigit() or _valid_k):
+            raise ValueError(
+                f"type_digits requires digits with optional k suffix, got {text!r}")
         if self.dry_run:
             print(f"  [dry-run] type digits {text!r}")
             return

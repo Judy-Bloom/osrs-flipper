@@ -30,7 +30,9 @@ from flipper.config import Config
 from flipper.ge import (
     GEClient,
     PRICE_FIELD,
+    PRICE_MINUS_BTN,
     PRICE_MORE_BTN,
+    PRICE_PLUS_BTN,
     QTY_FIELD,
     QTY_MORE_BTN,
     State,
@@ -155,32 +157,24 @@ class FieldValueMatchesUnitTests(Base):
         self.assertFalse(c._field_value_matches(
             self.frame, QTY_FIELD[0], QTY_FIELD[1], False, "1612"))
 
-    def test_winrt_fallback_used_with_prefill_namespace(self):
+    def test_prefill_miss_returns_false_without_winrt_fallback(self):
         c = self.make_client()
-        seen = {}
 
-        def fake_winrt(crop, expected, ns):
-            seen.update(expected=expected, ns=ns, shape=None if crop is None
-                        else crop.shape)
-            return True
-        c._winrt_digits_match = fake_winrt
-        # Force strict to miss (count matches, so WinRT is consulted).
+        def fail_winrt(*a, **k):
+            raise AssertionError("prefill check must not call WinRT OCR")
+        c._winrt_digits_match = fail_winrt
+        # Force strict to miss (equal digit count used to trigger WinRT).
         c._field_digit_glyphs = lambda *a, **k: [np.zeros((20, 16), np.uint8)] * 4
         c._verify_glyphs_strict = lambda *a, **k: (False, "mock miss")
-        self.assertTrue(c._field_value_matches(
+        self.assertFalse(c._field_value_matches(
             self.frame, QTY_FIELD[0], QTY_FIELD[1], False, QTY))
-        self.assertEqual(seen["expected"], "1612")
-        self.assertEqual(seen["ns"], "prefill_field")
-        self.assertIsNotNone(seen["shape"])
 
     def test_panic_halt_propagates(self):
         c = self.make_client()
 
         def boom(*a, **k):
             raise PanicHalt("panic halt: test")
-        c._winrt_digits_match = boom
-        c._field_digit_glyphs = lambda *a, **k: [np.zeros((20, 16), np.uint8)] * 4
-        c._verify_glyphs_strict = lambda *a, **k: (False, "mock miss")
+        c._field_digit_glyphs = boom
         with self.assertRaises(PanicHalt):
             c._field_value_matches(
                 self.frame, QTY_FIELD[0], QTY_FIELD[1], False, QTY)
@@ -212,6 +206,23 @@ class SetQtyPriceSkipTests(Base):
         self.assertEqual(digits, list("1600"))
         self.assertEqual(c.input.typed.count("\n"), 1)
 
+    def test_quantity_thousands_typed_with_k_shorthand(self):
+        c = self.make_client()
+        self.assertTrue(c._set_qty_price(13000, PRICE))
+        self.assertIn(QTY_MORE_BTN, c._clicks)
+        self.assertNotIn(PRICE_MORE_BTN, c._clicks)
+        typed = [t for t in c.input.typed if t not in ("\x08", "\n")]
+        self.assertEqual("".join(typed), "13k")
+
+    def test_entry_typed_text_k_shorthand_rules(self):
+        self.assertEqual(GEClient._entry_typed_text("quantity", 13000), "13k")
+        self.assertEqual(GEClient._entry_typed_text("quantity", 39000), "39k")
+        self.assertEqual(GEClient._entry_typed_text("quantity", 1000), "1k")
+        self.assertEqual(GEClient._entry_typed_text("quantity", 13500), "13500")
+        self.assertEqual(GEClient._entry_typed_text("quantity", 999), "999")
+        # Price fields keep full digits.
+        self.assertEqual(GEClient._entry_typed_text("price", 13000), "13000")
+
     def test_dry_run_falls_back_to_old_behavior(self):
         c = self.make_client(dry_run=True)
         self.assertTrue(c._set_qty_price(QTY, PRICE))
@@ -240,6 +251,113 @@ class SetQtyPriceSkipTests(Base):
                                              "Sapphire ring.png"))
         self.assertEqual(c._clicks, [])
         self.assertEqual(c.input.typed, [])
+
+
+class SetQtyPriceArrowTests(Base):
+    """When the desired price is within a couple gp of the prefilled
+    price, click the setup +/- arrows instead of opening the price
+    prompt and retyping; fall back to typing on readback miss or >2gp."""
+
+    def _arrow_client(self):
+        c = self.make_client()
+        waits = []
+
+        def _wait(value, timeout_s=1.5):
+            waits.append(value)
+            return True
+        c._wait_for_setup_price = _wait
+        c._arrow_waits = waits
+        return c
+
+    def test_plan_on_real_frame(self):
+        c = self.make_client()
+        self.assertEqual(c._prefilled_price_arrow_plan(self.frame, 405),
+                         (PRICE_MINUS_BTN, 1))
+        self.assertEqual(c._prefilled_price_arrow_plan(self.frame, 407),
+                         (PRICE_PLUS_BTN, 1))
+        self.assertEqual(c._prefilled_price_arrow_plan(self.frame, 404),
+                         (PRICE_MINUS_BTN, 2))
+        self.assertEqual(c._prefilled_price_arrow_plan(self.frame, 408),
+                         (PRICE_PLUS_BTN, 2))
+        self.assertIsNone(c._prefilled_price_arrow_plan(self.frame, 406))
+        self.assertIsNone(c._prefilled_price_arrow_plan(self.frame, 409))
+        self.assertIsNone(c._prefilled_price_arrow_plan(self.frame, 403))
+        # Fail closed on no frame / bad input.
+        self.assertIsNone(c._prefilled_price_arrow_plan(None, 405))
+        self.assertIsNone(c._prefilled_price_arrow_plan(self.frame, None))
+        self.assertIsNone(c._prefilled_price_arrow_plan(self.frame, 0))
+        self.assertIsNone(c._prefilled_price_arrow_plan(self.frame, -405))
+
+    def test_plan_dry_run_disabled(self):
+        c = self.make_client(dry_run=True)
+        self.assertIsNone(c._prefilled_price_arrow_plan(self.frame, 405))
+
+    def test_plan_ambiguous_match_fails_closed(self):
+        c = self.make_client()
+        c._field_strict_matches = lambda *a, **k: True
+        self.assertIsNone(c._prefilled_price_arrow_plan(self.frame, 405))
+
+    def test_price_one_below_prefill_clicks_minus_once(self):
+        c = self._arrow_client()
+        self.assertTrue(c._set_qty_price(QTY, 405))
+        self.assertEqual(c._clicks, [PRICE_MINUS_BTN])
+        self.assertEqual(c._arrow_waits, [405])
+        self.assertEqual(c.input.typed, [])
+
+    def test_price_one_above_prefill_clicks_plus_once(self):
+        c = self._arrow_client()
+        self.assertTrue(c._set_qty_price(QTY, 407))
+        self.assertEqual(c._clicks, [PRICE_PLUS_BTN])
+        self.assertEqual(c._arrow_waits, [407])
+        self.assertEqual(c.input.typed, [])
+
+    def test_price_two_below_prefill_clicks_minus_twice(self):
+        c = self._arrow_client()
+        self.assertTrue(c._set_qty_price(QTY, 404))
+        self.assertEqual(c._clicks, [PRICE_MINUS_BTN, PRICE_MINUS_BTN])
+        self.assertEqual(c._arrow_waits, [405, 404])
+        self.assertEqual(c.input.typed, [])
+
+    def test_price_two_above_prefill_clicks_plus_twice(self):
+        c = self._arrow_client()
+        self.assertTrue(c._set_qty_price(QTY, 408))
+        self.assertEqual(c._clicks, [PRICE_PLUS_BTN, PRICE_PLUS_BTN])
+        self.assertEqual(c._arrow_waits, [407, 408])
+        self.assertEqual(c.input.typed, [])
+
+    def test_price_three_away_uses_prompt_typing(self):
+        c = self._arrow_client()
+        self.assertTrue(c._set_qty_price(QTY, 409))
+        self.assertNotIn(PRICE_PLUS_BTN, c._clicks)
+        self.assertNotIn(PRICE_MINUS_BTN, c._clicks)
+        self.assertIn(PRICE_MORE_BTN, c._clicks)
+        digits = [t for t in c.input.typed if t not in ("\x08", "\n")]
+        self.assertEqual(digits, list("409"))
+        self.assertEqual(c._arrow_waits, [])
+
+    def test_arrow_readback_miss_falls_back_to_prompt_typing(self):
+        c = self.make_client()
+        c._wait_for_setup_price = lambda *a, **k: False
+        self.assertTrue(c._set_qty_price(QTY, 407))
+        self.assertEqual(c._clicks[0], PRICE_PLUS_BTN)
+        self.assertIn(PRICE_MORE_BTN, c._clicks)
+        digits = [t for t in c.input.typed if t not in ("\x08", "\n")]
+        self.assertEqual(digits, list("407"))
+        self.assertEqual(c.input.typed.count("\n"), 1)
+
+    def test_wait_for_setup_price_real_frame(self):
+        c = self.make_client()
+        self.assertTrue(c._wait_for_setup_price(406, timeout_s=0.01))
+        self.assertFalse(c._wait_for_setup_price(405, timeout_s=0.01))
+
+    def test_arrow_panic_propagates(self):
+        c = self._arrow_client()
+
+        def boom(*a, **k):
+            raise PanicHalt("panic halt: test")
+        c._click_frame_verified = boom
+        with self.assertRaises(PanicHalt):
+            c._set_qty_price(QTY, 405)
 
 
 if __name__ == "__main__":

@@ -463,6 +463,23 @@ class ReviewFixesTest(unittest.TestCase):
             int(sup.ledger.kv_get(f"relogin_fail_streak:{sup.account}", 0) or 0), 0)
         self.assertEqual(len(sup.client.find("setup_buy_offer")), 1)
 
+    def test_afk_cycle_relogins_immediately_at_offer_update_timer(self):
+        self.state = logged_out_state()
+        sup = self.make_sup(dry=False, candidates=[])
+        sup.mode = "afk"
+        # Even with a nonzero humanized away delay configured, the AFK
+        # timer-expiry cycle relogins immediately (no extra delay/return).
+        sup.cfg.logout_relogin_min_s = 30.0
+        sup.cfg.logout_relogin_max_s = 30.0
+
+        def _flip(client):
+            self.state = trusted_state()
+        sup.client.ensure_mutation = _flip
+        actions = sup.cycle()
+        self.assertEqual(len(sup.client.find("ensure_ge_open")), 1)
+        self.assertTrue(any("relogged" in a for a in actions), actions)
+        self.assertIsNone(sup._logout_relogin_at)
+
     def test_live_relogin_throttled_with_backoff(self):
         self.state = logged_out_state()
         sup = self.make_sup(dry=False, candidates=[])

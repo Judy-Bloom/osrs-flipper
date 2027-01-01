@@ -103,13 +103,15 @@ def assumed_share_for(posture, mode, cfg=None) -> float:
     m = normalize_mode(mode)
     if posture == "penny":
         if m == "sleep":
-            default, name = 0.15, "share_penny_sleep"
+            default, name = 0.25, "share_penny_sleep"
         elif m == "afk":
             default, name = 0.20, "share_penny_afk"
         else:
             default, name = 0.25, "share_penny_awake"
         return float(_cfg_get(cfg, name, default))
     if posture == "join":
+        if m == "sleep":
+            return float(_cfg_get(cfg, "sleep_queue_share", 0.25))
         return float(_cfg_get(cfg, "share_join", 0.10))
     return float(_cfg_get(cfg, "assumed_queue_share", 0.10))
 

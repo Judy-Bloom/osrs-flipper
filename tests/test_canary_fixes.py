@@ -1018,6 +1018,8 @@ class RelistHeldMinOvTests(unittest.TestCase):
         sup._is_sell_skipped = lambda iid: False
         sup._tail_released_until = lambda iid: 0.0
         sup._held_margin_floor = lambda c: 2
+        sup._fifo_basis_coverage = lambda *a, **kw: ("none", None)
+        sup._sell_price_clears_fifo_basis = lambda *a, **kw: True
         sup._ensure_open = lambda: True
         sup._read_bridge = lambda: state
         sup._inventory_entry_in = lambda st, iid, name, need_qty=None: (0, 10)

@@ -543,13 +543,15 @@ class Dashboard:
 
     def __init__(self, stream=None, run_id=None, start_ts=None,
                  refresh_s=1.0, color=True, redirect_stdout=False,
-                 enabled=True, paused_fn=None, sleep_state_fn=None):
+                 enabled=True, paused_fn=None, sleep_state_fn=None,
+                 mode_request_fn=None):
         self.stream = stream
         self._stream = stream
         self._original_stream = stream
         self.run_id = run_id
         self._paused_fn = paused_fn
         self._sleep_state_fn = sleep_state_fn
+        self._mode_request_fn = mode_request_fn
         self.start_ts = _f(start_ts, 0.0) if start_ts is not None else None
         try:
             self.refresh_s = float(refresh_s)
@@ -930,6 +932,15 @@ class Dashboard:
         ]
         mode_raw = snap.get("mode")
         mode_key = None
+        pending_mode = None
+        _mrf = getattr(self, "_mode_request_fn", None)
+        if callable(_mrf):
+            try:
+                _pv = _mrf()
+                if _pv:
+                    pending_mode = normalize_mode(_pv)
+            except Exception:
+                pending_mode = None
         if mode_raw:
             try:
                 mode_key = normalize_mode(mode_raw)
@@ -937,7 +948,15 @@ class Dashboard:
                 mode_key = None
             mode_lbl = MODE_LABELS.get(mode_key, _clean_text(mode_raw).upper())
             status_segs.append((f"   mode {mode_lbl}", _DIM))
-            if mode_key == MODE_AFK and snap.get("next_check_ts") is not None:
+            if pending_mode and pending_mode != mode_key:
+                pending_lbl = MODE_LABELS.get(
+                    pending_mode, _clean_text(pending_mode).upper())
+                status_segs.append(
+                    (f" · {pending_lbl} requested…",
+                     f"{_BOLD};{_YELLOW}"))
+            if (mode_key == MODE_AFK
+                    and not (pending_mode and pending_mode != mode_key)
+                    and snap.get("next_check_ts") is not None):
                 try:
                     rem = max(0, int(math.ceil(
                         float(snap["next_check_ts"]) - now_f)))
@@ -950,6 +969,12 @@ class Dashboard:
             if mode_key in MODE_CONSOLE_DOCS:
                 status_segs.append(
                     (f" · {MODE_CONSOLE_DOCS[mode_key]}", _DIM))
+        elif pending_mode:
+            pending_lbl = MODE_LABELS.get(
+                pending_mode, _clean_text(pending_mode).upper())
+            status_segs.append(
+                (f"   mode {pending_lbl} requested…",
+                 f"{_BOLD};{_YELLOW}"))
         if width < 49:
             lines.append(box(status_segs))
             status_segs = []
@@ -1213,7 +1238,13 @@ class Dashboard:
             lines.append(divider())
 
         # NOW footer + mode/sleep/pause buttons + hint ------------------
-        now_text = _clean_text(trace or snap.get("phase") or status, limit=100)
+        if pending_mode and (mode_key is None or pending_mode != mode_key):
+            pending_lbl = MODE_LABELS.get(
+                pending_mode, _clean_text(pending_mode).upper())
+            now_text = (f"{pending_lbl} requested — applying at next "
+                        f"safe cycle boundary")
+        else:
+            now_text = _clean_text(trace or snap.get("phase") or status, limit=100)
         button_txt = "[P RESUME]" if paused_now else "[P PAUSE]"
         lines.append(box([("NOW  ", "1;96"), (now_text, _BOLD)]))
         if sleep_state == "requested":
@@ -1229,6 +1260,10 @@ class Dashboard:
         mode_afk_txt = "[F AFK]"
         active_style = _GREEN if mode_key == MODE_ACTIVE else _CYAN
         afk_style = _GREEN if mode_key == MODE_AFK else _CYAN
+        if pending_mode == MODE_ACTIVE and pending_mode != mode_key:
+            active_style = _YELLOW
+        if pending_mode == MODE_AFK and pending_mode != mode_key:
+            afk_style = _YELLOW
         btn_sep = " "
         show_mode_buttons = content_w >= 86
         mode_btn_span = (len(sleep_txt) + len(btn_sep) + len(button_txt))

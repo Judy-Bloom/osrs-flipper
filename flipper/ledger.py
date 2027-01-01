@@ -1763,12 +1763,34 @@ class Ledger:
 
     def _close_slot_plans(self, account, slot, now_s) -> int:
         rows = self.conn.execute(
-            "SELECT placed_at_key FROM slot_plans WHERE account=? AND slot=? AND closed=0",
+            "SELECT placed_at_key, completed_quantity, spent FROM slot_plans "
+            "WHERE account=? AND slot=? AND closed=0",
             (account, slot)).fetchall()
-        for (k,) in rows:
+        for k, old_done, old_spent in rows:
+            # Reconcile final progress/spent from the ledger fills before
+            # clearing: a last-second fill can land before the cancel takes
+            # effect and must not leave stale completed/spent metadata.
+            try:
+                fq, fgp = self.conn.execute(
+                    "SELECT COALESCE(SUM(qty),0), COALESCE(SUM(gp),0) FROM fills "
+                    "WHERE account=? AND slot=? AND placed_at_key=?",
+                    (account, slot, k)).fetchone()
+                fq_i, fgp_i = int(fq or 0), int(fgp or 0)
+            except Exception:
+                fq_i, fgp_i = 0, 0
+            done_vals = []
+            try:
+                if old_done is not None:
+                    done_vals.append(int(old_done))
+            except (TypeError, ValueError):
+                pass
+            if fq_i > 0:
+                done_vals.append(fq_i)
+            new_done = max(done_vals) if done_vals else None
+            new_spent = fgp_i if fq_i > 0 else old_spent
             self.conn.execute(
                 "UPDATE slot_plans SET closed=1, state='EMPTY', status='cleared', "
-                "remaining_quantity=0, updated_ts=? "
+                "remaining_quantity=0, completed_quantity=?, spent=?, updated_ts=? "
                 "WHERE account=? AND slot=? AND placed_at_key=?",
-                (now_s, account, slot, k))
+                (new_done, new_spent, now_s, account, slot, k))
         return len(rows)

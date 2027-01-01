@@ -223,16 +223,21 @@ class RoiFloorTest(unittest.TestCase):
         self.assertEqual(awake, [])
         # Sleep equivalent (margin >=5% fixture): accepted at the 0.0025
         # sleep floor while its e_roi_h is below the awake 0.01 floor.
+        # Keep the legacy 0.15 share here so this fixture isolates the ROI
+        # floor rather than the 2026-12-30 sleep sizing increase.
         m2, lat2, oh2, five2 = _fixture(
             778, "SlowSleep", L=999, H=1081, avg_low=1000, avg_high=1080,
             fm_avg_high=1080, hv=600, lv=600, value=1040, limit=100000)
         # widen spread so sleep margin clears 5%: B=1000 S=1079 margin ~58
-        base2 = rank(m2, lat2, five2, _cfg(), one_hour=oh2, now=NOW,
+        legacy_sleep = _cfg(share_penny_sleep=0.15, sleep_queue_share=0.15)
+        base2 = rank(m2, lat2, five2, legacy_sleep, one_hour=oh2, now=NOW,
                      equity=14_000_000, mode="sleep")
         self.assertEqual(len(base2), 1, base2)
         self.assertLess(base2[0].e_roi_h, 0.01)
         self.assertGreaterEqual(base2[0].e_roi_h, 0.0025)
-        slept = rank(m2, lat2, five2, _cfg(min_e_roi_h_sleep=0.0025),
+        slept = rank(m2, lat2, five2,
+                     _cfg(min_e_roi_h_sleep=0.0025, share_penny_sleep=0.15,
+                          sleep_queue_share=0.15),
                      one_hour=oh2, now=NOW, equity=14_000_000, mode="sleep")
         self.assertEqual(len(slept), 1)
 

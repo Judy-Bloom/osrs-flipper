@@ -33,8 +33,10 @@ Python 3.14 (`py` on Windows). Bot lives in `flipper/`.
   / `... rank [--overnight]`
 - Autonomous loop (dry-run default; ONLY explicit `--live` sends input;
   default poll adaptive 6s empty/uncollected / 10s active, `--poll-seconds`
-  overrides):
-  `flipper\.venv\Scripts\python -m flipper.main trade [--once] [--live] [--poll-seconds S] [--overnight] [--reset-breakers]`
+  overrides; `--unattended` enables the daily local schedule SLEEP
+  20:00-06:00 / AFK 06:00-10:00 / ACTIVE 10:00-16:00 / AFK 16:00-20:00
+  plus automatic RuneLite reopen via Jagex Launcher after close/update):
+  `flipper\.venv\Scripts\python -m flipper.main trade [--once] [--live] [--unattended] [--poll-seconds S] [--overnight] [--reset-breakers]`
 - Deterministic login->GE state machine (no daemon; exits after GE_OPEN
   is Bridge-verified): `flipper\.venv\Scripts\python -m flipper.main ensure-ge [--live] [--timeout SECONDS] [--reset-pin-lock]`
   (dry-run report by default; `--live` holds the same cursor lock as `trade`)
@@ -61,14 +63,24 @@ Python 3.14 (`py` on Windows). Bot lives in `flipper/`.
 - Do not edit generated or vendored files by hand.
 - Ask before adding dependencies or changing tooling.
 - Character constraint: F2P now (ex-member). Never withdraw from or deposit
-  to the bank, and never click the GE-main Collect button. Keep/use the cash
-  stack in inventory; leave bank cash alone. (Buy offers pull inventory coins
-  first, then bank — the low-level buy Confirm gate refuses any order that
-  could need bank cash; see `docs/trading-strategy.md` §8.)
+  to the bank. The GE-main Collect button is allowed only for fully completed
+  offers (BOUGHT/SOLD): one click collects completed/boxed offers to
+  inventory, with inventory reserve/headroom checked first; cancelled offers
+  and any fallback still use offer-view boxes. Keep/use the cash stack in
+  inventory; leave bank cash alone. (Buy offers pull inventory coins first,
+  then bank - the low-level buy Confirm gate refuses any order that could
+  need bank cash; see `docs/trading-strategy.md` §8/§38.)
 - Account trust: pin `expected_account_hash` and/or `expected_rsn` in
   `config.json` before any live run; Bridge state is trusted only via
   `bridge_trust_errors` (loggedIn/gameState/inventoryLoaded/GE loaded, fresh
   heartbeat, no health spikes/pending).
+- Default world: `Config.default_world = 418` (main-game F2P world);
+  login/relogin OCR-checks the login-screen world box and, if needed, opens
+  the world selector (digit-template page reader + next-page template) to
+  select and Confirm 418. Minimap GE reorientation uses white octagon wall
+  lines (`flipper/minimap.py`), not moving icons, and left-clicks the
+  minimap toward the octagon centre before the existing hover-verified GE
+  search.
 - GE PIN comes from env `OSRS_GE_PIN` only; never stored in config/ledger.
 - Mouse input moves the user's REAL cursor (single-cursor desktop; SendInput).
   Live commands hold a machine-wide single-instance mutex (`--live` refuses

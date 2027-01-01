@@ -350,6 +350,31 @@ class PreBuyGuardTests(GeSafetyBase):
         self.assertFalse(ok)
         self.assertIn("buy limit", why)
 
+    def test_sleep_multiwindow_buy_limit_and_per_item_cap(self):
+        # Sleep may draw on 3 x 4h limit windows (12h unattended), awake
+        # stays strictly single-window.
+        client = self._client_with_bridge(
+            bridge_state(coins=10_000_000), limit=1000)
+        ok_a, why_a = client.pre_buy_confirm_check(
+            2500, 100, ITEM, 0, mode="awake")
+        self.assertFalse(ok_a)
+        self.assertIn("buy limit", why_a)
+        ok_s, why_s = client.pre_buy_confirm_check(
+            2500, 100, ITEM, 0, mode="sleep")
+        self.assertTrue(ok_s, why_s)
+        ok_over, why_over = client.pre_buy_confirm_check(
+            3500, 100, ITEM, 0, mode="sleep")
+        self.assertFalse(ok_over)
+        self.assertIn("buy limit", why_over)
+        # Sleep per-item cap is 4M while awake remains 1M (equity 14M:
+        # sleep min(25%*14M, 4M) = 3.5M; awake min(3.5M, 1M) = 1M).
+        client2 = self._client_with_bridge(
+            bridge_state(coins=14_000_000), limit=100_000)
+        self.assertFalse(client2.pre_buy_confirm_check(
+            1500, 1000, ITEM, 0, mode="awake")[0])
+        self.assertTrue(client2.pre_buy_confirm_check(
+            1500, 1000, ITEM, 0, mode="sleep")[0])
+
     def test_sleep_exposure_cap_tighter_than_awake(self):
         # equity 6.2M (1M coins + 3M inv + 2.2M reserved); new order 400k:
         # awake exposure 2.6M <= 3.1M pass, sleep 2.6M > 2.48M refuse.
@@ -899,6 +924,66 @@ class CollectAbortTests(GeSafetyBase):
         self.assertNotIn(OFFER_ITEM_BOX, client.input.clicks)
         self.assertNotIn(OFFER_COINS_BOX, client.input.clicks)
         self.assertIn(BACK_BTN, client.input.clicks)
+
+    def test_abort_retries_red_x_once_when_first_click_lost(self):
+        client = self.make_client(live=True)
+        client._allow_noncalibrated_frame_for_tests = True
+        client._bridge_poll_timeout_s = 6.0
+        client._sleep = lambda s: None
+        state_box = {"state": State.GE_OPEN}
+        client.detect = lambda frame: (state_box["state"], {})
+        bstate = bridge_state(offers={0: buying_offer(0)})
+        client.bridge_reader = lambda: bstate
+        abort_clicks = []
+
+        def on_click(x, y):
+            if (x, y) == SLOT_CENTERS[0]:
+                state_box["state"] = State.GE_OFFER
+            elif (x, y) == ABORT_BTN:
+                abort_clicks.append(1)
+                if len(abort_clicks) >= 2:  # first click lost; retry lands
+                    bstate["grandExchange"]["offers"]["0"]["state"] = "CANCELLED_BUY"
+            elif (x, y) == BACK_BTN:
+                state_box["state"] = State.GE_OPEN
+                bstate["grandExchange"]["offers"]["0"] = {
+                    "slot": 0, "state": "EMPTY", "seenThisSession": True,
+                    "observedAt": int(time.time() * 1000)}
+        client.input.on_click = on_click
+        result = client.abort_offer(
+            0, expected_item_id=ITEM, expected_listed_price=44,
+            expected_placed_at=111)
+        self.assertIs(result, State.GE_OPEN)
+        self.assertEqual(len(abort_clicks), 2)
+        self.assertEqual(client.last_abort_click_count, 2)
+        self.assertFalse(client.last_abort_no_cancel)
+
+    def test_abort_does_not_retry_when_offer_view_vanished(self):
+        client = self.make_client(live=True)
+        client._allow_noncalibrated_frame_for_tests = True
+        client._bridge_poll_timeout_s = 6.0
+        client._sleep = lambda s: None
+        state_box = {"state": State.GE_OPEN}
+        client.detect = lambda frame: (state_box["state"], {})
+        bstate = bridge_state(offers={0: buying_offer(0)})
+        client.bridge_reader = lambda: bstate
+        abort_clicks = []
+
+        def on_click(x, y):
+            if (x, y) == SLOT_CENTERS[0]:
+                state_box["state"] = State.GE_OFFER
+            elif (x, y) == ABORT_BTN:
+                abort_clicks.append(1)
+                # Missed cancel: UI left the offer view (e.g. GE closed).
+                state_box["state"] = State.UNKNOWN
+        client.input.on_click = on_click
+        result = client.abort_offer(
+            0, expected_item_id=ITEM, expected_listed_price=44,
+            expected_placed_at=111)
+        self.assertIs(result, State.UNKNOWN)
+        self.assertEqual(len(abort_clicks), 1)
+        self.assertEqual(client.last_abort_click_count, 1)
+        self.assertTrue(client.last_abort_no_cancel)
+        self.assertEqual(client.last_abort_ui_state, State.UNKNOWN.value)
 
 
 class PinTests(GeSafetyBase):

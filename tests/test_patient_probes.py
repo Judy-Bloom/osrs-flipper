@@ -106,9 +106,9 @@ class PatientBidTests(_Fixture, unittest.TestCase):
         self.assertEqual(cands[0]["sell"], 2099)
         self.assertGreater(cands[0]["margin"], 0)
 
-        # Below-margin only (knife/volume guards all pass, margin 39 < 49).
-        self.set_latest(2222, high=2020, low=2000, high_age=60, low_age=60)
-        self.set_buckets(2222, avg_low=2000, avg_high=2020,
+        # Below-margin only (knife/volume guards all pass, margin 37 < 39).
+        self.set_latest(2222, high=2018, low=2000, high_age=60, low_age=60)
+        self.set_buckets(2222, avg_low=2000, avg_high=2018,
                          high_vol=1000, low_vol=1000)
         self.assertEqual(sup._patient_bid_candidates(
             state=self.state, offers=sup._offers(self.state)), [])

@@ -308,16 +308,26 @@ def linux_client_rect(wid, x11_native=None, runner=None, which=None):
 
 
 def find_window_info_linux(title_contains: str, x11_native=None, runner=None,
-                           which=None) -> WindowInfo | None:
+                           which=None, *, exclude_title_substrings=None,
+                           min_size=None) -> WindowInfo | None:
     """First xdotool window whose name contains *title_contains* (ci),
     mirroring the Windows title/size rule (>50px)."""
+    excludes = [str(s).lower() for s in (exclude_title_substrings or ())
+                if str(s)]
     for wid in linux_window_ids(title_contains, runner=runner, which=which):
         title = linux_window_title(wid, runner=runner, which=which) or ""
         if title_contains and title_contains.lower() not in title.lower():
             continue
+        low = title.lower()
+        if any(s in low for s in excludes):
+            continue
         rect = linux_client_rect(wid, x11_native=x11_native,
                                  runner=runner, which=which)
         if rect is not None and rect[2] > 50 and rect[3] > 50:
+            if min_size is not None:
+                mw, mh = int(min_size[0]), int(min_size[1])
+                if rect[2] < mw or rect[3] < mh:
+                    continue
             return WindowInfo(hwnd=wid, rect=rect, title=title,
                               pid=linux_window_pid(wid, runner=runner,
                                                    which=which),
@@ -326,13 +336,27 @@ def find_window_info_linux(title_contains: str, x11_native=None, runner=None,
 
 
 def find_window_info(title_contains: str, user32=None, _platform=None,
-                     x11_native=None, runner=None, which=None) -> WindowInfo | None:
-    """First visible window whose title contains *title_contains* (ci)."""
+                     x11_native=None, runner=None, which=None, *,
+                     exclude_title_substrings=None, min_size=None,
+                     prefer_largest: bool = False) -> WindowInfo | None:
+    """First visible window whose title contains *title_contains* (ci).
+
+    Optional filters (default None/False preserve the legacy behavior):
+    ``exclude_title_substrings`` skips launcher/splash windows whose
+    title also contains the client name; ``min_size=(w,h)`` requires a
+    minimum client rectangle; ``prefer_largest`` picks the largest
+    matching visible window (e.g. the real RuneLite client over a tiny
+    startup splash).
+    """
     if user32 is None and _is_linux_platform(_platform or sys.platform):
-        return find_window_info_linux(title_contains, x11_native=x11_native,
-                                      runner=runner, which=which)
+        return find_window_info_linux(
+            title_contains, x11_native=x11_native, runner=runner,
+            which=which, exclude_title_substrings=exclude_title_substrings,
+            min_size=min_size)
     user32 = user32 or _default_user32()
-    found: dict = {}
+    excludes = [str(s).lower() for s in (exclude_title_substrings or ())
+                if str(s)]
+    found = []
 
     ENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
@@ -345,18 +369,30 @@ def find_window_info(title_contains: str, user32=None, _platform=None,
         title = _window_title(hwnd, user32)
         if not title or title_contains.lower() not in title.lower():
             return True
+        low = title.lower()
+        if any(s in low for s in excludes):
+            return True
         rect = get_window_rect(hwnd, user32=user32)
         if rect is not None and rect[2] > 50 and rect[3] > 50:
+            if min_size is not None:
+                mw, mh = int(min_size[0]), int(min_size[1])
+                if rect[2] < mw or rect[3] < mh:
+                    return True
             info = WindowInfo(
                 hwnd=hwnd, rect=rect, title=title,
                 pid=_window_pid(hwnd, user32),
                 class_name=_window_class(hwnd, user32))
-            found["info"] = info
-            return False
+            found.append(info)
+            if not prefer_largest:
+                return False
         return True
 
     user32.EnumWindows(ENUMPROC(cb), 0)
-    return found.get("info")
+    if not found:
+        return None
+    if prefer_largest:
+        return max(found, key=lambda i: int(i.rect[2]) * int(i.rect[3]))
+    return found[0]
 
 
 def find_window_handle(title_contains: str, user32=None, _platform=None,

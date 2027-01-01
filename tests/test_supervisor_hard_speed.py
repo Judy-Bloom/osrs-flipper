@@ -423,7 +423,7 @@ class UncertainLatchTests(_SharedLedgerCase):
         sup = bare_sup(self.ledger, client, self.clock, dry=True)
         sup.cfg = Config()
         sup.mode = "awake"
-        sup._mapping = {999: {"limit": 10_000}}  # never fetch prices mapping
+        sup._mapping = {999: {"limit": 10_000, "members": False}}  # no price fetch
         sup._exp_hash = int(ACCT)
         st = trusted_state()
         sup.bridge_reader = lambda **kw: st

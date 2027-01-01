@@ -270,6 +270,11 @@ class BuyOcrFlowTests(GeSafetyBase):
 
     def test_single_candidate_label_miss_still_uses_setup_name_gate(self):
         client = self._buy_client(candidates=[2], label_matches=[], cell=2)
+
+        def no_label_ocr(*a, **k):
+            raise AssertionError(
+                "single icon candidate must skip external label OCR")
+        client._ocr_find_label_matches = no_label_ocr
         result = client.setup_buy_offer(
             "Bones", 10, 44, slot_index=0, confirm=True,
             item_id=ITEM, icon_file="Bones.png")
@@ -495,6 +500,72 @@ class OtherReviewFixTests(GeSafetyBase):
         self.assertLess(client.input.clicks.index(ABORT_BTN),
                         client.input.clicks.index(OFFER_ITEM_BOX))
         self.assertIn(OFFER_COINS_BOX, client.input.clicks)
+
+    def test_collect_cross_slot_diff_detects_other_slot_payout(self):
+        pre = {
+            0: ("SOLD", ITEM, 1052, 100, 100, 0, 0, "10"),
+            1: ("SELLING", 2351, 114, 10, 5, 0, 0, "11"),
+        }
+        # Normal progress on slot 1 (fill only, no collection) is not a payout.
+        cur_fill = dict(pre)
+        cur_fill[1] = ("SELLING", 2351, 114, 10, 6, 0, 0, "11")
+        self.assertEqual(
+            GEClient._collect_cross_slot_diff(pre, cur_fill, 0), {})
+        # Collected quantity/coins on another slot is a cross-slot payout.
+        cur_payout = dict(pre)
+        cur_payout[1] = ("SELLING", 2351, 114, 10, 5, 10, 1000, "11")
+        diff = GEClient._collect_cross_slot_diff(pre, cur_payout, 0)
+        self.assertIn(1, diff)
+        # Another slot transitioning to EMPTY/CANCELLED also flags.
+        cur_empty = dict(pre)
+        cur_empty[1] = ("EMPTY", None, None, None, None, None, None, "None")
+        self.assertIn(1, GEClient._collect_cross_slot_diff(pre, cur_empty, 0))
+
+    def test_abort_defers_when_progress_changes_after_visual_verification(self):
+        client = self.make_client(live=True)
+        client._allow_noncalibrated_frame_for_tests = True
+        state_box = {"state": State.GE_OPEN}
+        client.detect = self._detect_stub(state_box)
+        bstate = bridge_state(offers={0: buying_offer(0)})
+        off = bstate["grandExchange"]["offers"]["0"]
+        off["completedQuantity"] = 0
+        off["collectedQuantity"] = 0
+        client.bridge_reader = lambda: bstate
+        clicked = []
+
+        def on_click(x, y):
+            if (x, y) == SLOT_CENTERS[0]:
+                state_box["state"] = State.GE_OFFER
+            elif (x, y) == ABORT_BTN:
+                clicked.append("ABORT")
+            elif (x, y) == BACK_BTN:
+                state_box["state"] = State.GE_OPEN
+        client.input.on_click = on_click
+        _orig_obs = client._observed_state
+        _orig_settle = client._settle_sleep
+        _mut = {"done": False, "armed": False}
+
+        def _settle_spy(*a, **k):
+            res = _orig_settle(*a, **k)
+            if state_box["state"] is State.GE_OFFER:
+                _mut["armed"] = True
+            return res
+
+        def _obs_spy(*a, **k):
+            res = _orig_obs(*a, **k)
+            if _mut["armed"] and state_box["state"] is State.GE_OFFER \
+                    and not _mut["done"]:
+                _mut["done"] = True
+                off["completedQuantity"] = 14  # late fill after settle guard
+            return res
+        client._settle_sleep = _settle_spy
+        client._observed_state = _obs_spy
+        result = client.abort_offer(0, expected_item_id=ITEM,
+                                    expected_listed_price=44,
+                                    expected_placed_at=111)
+        self.assertIs(result, State.GE_OPEN)
+        self.assertNotIn("ABORT", clicked)
+        self.assertNotIn(OFFER_ITEM_BOX, client.input.clicks)
 
 
 if __name__ == "__main__":

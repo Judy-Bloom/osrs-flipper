@@ -695,6 +695,16 @@ class SupervisorSafetyTest(unittest.TestCase):
         self.set_stack(1119, "Steel platebody", stack_qty, slot=7)
         return o
 
+    def _seed_extra_lot(self, sup, item_id=1119, qty=480, cost=800.0,
+                        key="extra-stack"):
+        now = int(time.time())
+        sup.ledger.conn.execute(
+            "INSERT INTO lots (account,item_id,qty_total,qty_remaining,"
+            "unit_cost,opened_ts,source_key,closed,slot,placed_at_key) "
+            "VALUES (?,?,?,?,?,?,?,0,NULL,?)",
+            (sup.account, item_id, qty, qty, cost, now, key, key))
+        sup.ledger.conn.commit()
+
     def test_abort_below_margin_refused_before_mouse(self):
         sup = self.make_sup(dry=False, candidates=[])
         self._partial_buy_state(sup)
@@ -734,6 +744,7 @@ class SupervisorSafetyTest(unittest.TestCase):
         sup._collect_timeout_s = 0.3
         placed = NOW_MS() - 600_000
         o = self._partial_buy_state(sup, completed=20, spent=16000, placed=placed)
+        self._seed_extra_lot(sup, qty=480)
         self.set_latest(1119, high=3001, low=2900)
         self.events.append({"type": "fill", "t": placed + 1000, "slot": 0,
                             "itemId": 1119, "side": "buy", "state": "BUYING",
@@ -760,6 +771,7 @@ class SupervisorSafetyTest(unittest.TestCase):
         sup._collect_timeout_s = 0.3
         placed = NOW_MS() - 600_000
         self._partial_buy_state(sup, completed=20, spent=16000, placed=placed)
+        self._seed_extra_lot(sup, qty=470)
         self.set_latest(1119, high=3001, low=2900)
         self.events.append({"type": "fill", "t": placed + 1000, "slot": 0,
                             "itemId": 1119, "side": "buy", "state": "BUYING",
@@ -984,6 +996,7 @@ class SupervisorSafetyTest(unittest.TestCase):
         self.forbid_record_buy(sup)
         placed = NOW_MS() - 600_000
         self.set_stack(1119, "Steel platebody", 500, slot=7)
+        self._seed_extra_lot(sup, qty=480)
         now_offer = offer(0, "CANCELLED_BUY", completed=20, total=100,
                           spent=16000, listed=800, placed_at=placed)
         self.set_offer(0, now_offer)

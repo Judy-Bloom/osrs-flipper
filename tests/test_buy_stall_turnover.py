@@ -177,7 +177,7 @@ class BuyStallTurnoverTest(_Fixture, unittest.TestCase):
         calls = self._spies(sup)
         out = sup._stall_actions([o])
         self.assertEqual(len(calls["requote"]), 1, out)
-        self.assertEqual(calls["requote"][0]["target"], 102)
+        self.assertEqual(calls["requote"][0]["target"], 101)
         self.assertEqual(calls["cancel"], [])
         self.assertEqual(sup.ledger.reprice_count(sup.account, 0, o["placedAt"]), 1)
 
@@ -295,7 +295,7 @@ class BuyStallTurnoverTest(_Fixture, unittest.TestCase):
     def test_sleep_buy_keeps_existing_hold_and_max_age(self):
         sup = self.make_sup(dry=False, candidates=[], allow_overnight=True)
         self.assertEqual(sup.mode, "sleep")
-        self.assertEqual(sup._max_stall_age_s(kind="active_buy"), 8 * 3600.0)
+        self.assertEqual(sup._max_stall_age_s(kind="active_buy"), 12 * 3600.0)
         self.set_latest(2222, high=200, low=100)
         self.set_buckets(2222, avg_low=100, avg_high=200)
         o = self._seed(sup, listed=100, total=100, completed=0, spent=0,

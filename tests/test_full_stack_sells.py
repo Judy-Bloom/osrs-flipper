@@ -57,6 +57,14 @@ class FullStackRelistTests(_Fixture, unittest.TestCase):
         sup = self._setup(qty=584, lots=[{
             "key": "p1:1119", "placed_key": "p1", "item_id": 1119,
             "item_name": "Steel platebody", "qty": 17, "cost_unit": 257.0}])
+        # Whole-stack tracking must cover all 584 units (extra manual
+        # untracked units now fail closed under the round-3 P0.4 gate).
+        sup.ledger.conn.execute(
+            "INSERT INTO lots (account,item_id,qty_total,qty_remaining,"
+            "unit_cost,opened_ts,source_key,closed,slot,placed_at_key) "
+            "VALUES (?,?,?,?,?,?,?,0,NULL,?)",
+            (sup.account, 1119, 584, 584, 257.0, 1, "legacy", "legacy"))
+        sup.ledger.conn.commit()
         out = sup._relist_held(self.state, sup._offers(self.state))
         self.assertTrue(any("relisted" in a for a in out), out)
         sells = sup.client.find("setup_sell_offer")

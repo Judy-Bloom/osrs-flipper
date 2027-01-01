@@ -173,15 +173,16 @@ class TestRankGuards(unittest.TestCase):
         c = results[0]
         self.assertEqual((c.buy_price, c.sell_price), (501, 564))
         self.assertEqual(c.margin, 52)
-        # fill_horizon_awake_h=1.0: Q_vol=500, cash cap 250k//501=499 binds.
-        self.assertEqual(c.achievable_qty, 499)
-        self.assertEqual(c.projected_profit_gp, 499 * 52)
-        self.assertEqual(c.cycle_profit, 499 * 52)
-        self.assertAlmostEqual(c.eta_buy_h, 499 / 500)
-        self.assertAlmostEqual(c.eta_sell_h, 499 / 500)
-        self.assertAlmostEqual(c.cycle_eta_h, 499 / 500 + 499 / 500 + 0.08)
+        # fill_horizon_awake_h=1.0: Q_vol=500, cash cap 250k//501=499 binds,
+        # then human-friendly buy sizing rounds down to 490.
+        self.assertEqual(c.achievable_qty, 490)
+        self.assertEqual(c.projected_profit_gp, 490 * 52)
+        self.assertEqual(c.cycle_profit, 490 * 52)
+        self.assertAlmostEqual(c.eta_buy_h, 490 / 500)
+        self.assertAlmostEqual(c.eta_sell_h, 490 / 500)
+        self.assertAlmostEqual(c.cycle_eta_h, 490 / 500 + 490 / 500 + 0.08)
         self.assertAlmostEqual(c.profit_per_slot_hour_gp,
-                               (499 * 52) / (499 / 500 + 499 / 500 + 0.08))
+                               (490 * 52) / (490 / 500 + 490 / 500 + 0.08))
         self.assertAlmostEqual(c.e_gph, c.profit_per_slot_hour_gp)
         self.assertGreater(c.e_roi_h, 0.0025)
         self.assertEqual((c.horizon, c.mode, c.stage), ("day", "awake", 3))
@@ -307,6 +308,22 @@ class TestRankGuards(unittest.TestCase):
         self.assertEqual(got, [])
 
 
+class HumanBuyQtyTests(unittest.TestCase):
+    def test_human_buy_qty_rounds_down_to_nice_values(self):
+        from flipper.strategy import human_buy_qty
+        cases = {
+            0: 0, -5: -5, 1: 1, 9: 9, 10: 10, 17: 15, 71: 70,
+            99: 99, 111: 111, 120: 120, 493: 490, 999: 999,
+            1217: 1200, 1968: 1900, 2575: 2500, 3333: 3333,
+            3390: 3333, 3400: 3400, 12345: 12000, 33333: 33333,
+            123456: 120000, 333333: 333333, 500: 500,
+        }
+        for raw, want in cases.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(human_buy_qty(raw), want)
+                self.assertLessEqual(human_buy_qty(raw), raw)
+
+
 class TestRankSizing(unittest.TestCase):
     def big_price(self, **bucket_kw):
         kw = dict(avg_high=5650, avg_low=5000, high_vol=800, low_vol=800)
@@ -316,43 +333,48 @@ class TestRankSizing(unittest.TestCase):
     def test_qvol_caps_quantity(self):
         # Equity 4M: cash allows floor(1M/5,001)=199; Q_vol with
         # fill_horizon_awake_h=1.0 is 1.0h*0.25*800 = 200 (cash binds).
+        # Human-friendly buy sizing rounds 199 down to 190.
         got = run_rank(mapping=make_mapping(value=5600),
                        latest=make_latest(high=5650, low=5000),
                        one_hour=self.big_price(), equity=4_000_000)
         self.assertEqual(len(got), 1)
-        self.assertEqual(got[0].achievable_qty, 199)
+        self.assertEqual(got[0].achievable_qty, 190)
 
     def test_equity_per_item_cap_shrinks_quantity(self):
         default = run_rank()
-        self.assertEqual(default[0].achievable_qty, 499)
-        # I=240k -> per-item cap 60k -> floor(60000/501)=119 < Q_vol 500.
+        self.assertEqual(default[0].achievable_qty, 490)
+        # I=240k -> per-item cap 60k -> floor(60000/501)=119 < Q_vol 500;
+        # nice rounding picks repeated-digit 111.
         shrunk = run_rank(equity=240_000)
         self.assertEqual(len(shrunk), 1)
-        self.assertEqual(shrunk[0].achievable_qty, 119)
+        self.assertEqual(shrunk[0].achievable_qty, 111)
 
     def test_none_cash_falls_back_to_cfg_capital_not_infinite(self):
         cfg = Config()
         cfg.capital_gp = 240_000
         got = run_rank(cfg=cfg, inventory_cash=None, equity=None)
         self.assertEqual(len(got), 1)
-        self.assertEqual(got[0].achievable_qty, 119)  # cfg capital cap binds
+        self.assertEqual(got[0].achievable_qty, 111)  # cfg capital cap binds
         # Explicit zero equity is never infinite cash.
         self.assertEqual(run_rank(equity=0), [])
 
     def test_committed_gp_reduces_exposure(self):
-        # Exposure 50%*1M=500k; committed 440k leaves 60k -> qty 119.
+        # Exposure 50%*1M=500k; committed 440k leaves 60k -> qty 119
+        # capped, nice-rounded to repeated-digit 111.
         got = run_rank(committed_gp=440_000)
         self.assertEqual(len(got), 1)
-        self.assertEqual(got[0].achievable_qty, 119)
+        self.assertEqual(got[0].achievable_qty, 111)
 
     def test_sleep_mode_candidate(self):
         got = run_rank(mode="sleep")
         self.assertEqual(len(got), 1)
         c = got[0]
         self.assertEqual((c.horizon, c.mode), ("overnight", "sleep"))
-        self.assertEqual(c.achievable_qty, 499)  # per-item cash cap binds
+        # Default capital_gp 1M -> per-item frac cap 25% = 250k -> 490 qty
+        # (sleep_per_item_cap_gp 4M is ceiling, not automatic target).
+        self.assertEqual(c.achievable_qty, 490)
         self.assertGreaterEqual(c.projected_profit_gp, 10_000)
-        self.assertLessEqual(c.eta_buy_h, 8.0)
+        self.assertLessEqual(c.eta_buy_h, 12.0)
 
     def test_stage_ramp(self):
         mapping = make_mapping(value=5600)
@@ -394,7 +416,7 @@ class TestRankSizing(unittest.TestCase):
         got = run_rank(mapping=mapping, latest=latest, one_hour=bucket,
                        ledger=RealLikeLedger(), equity=4_000_000)
         self.assertEqual(len(got), 1)
-        self.assertEqual(got[0].achievable_qty, 199)  # cash cap, NOT stage-0 cap 1
+        self.assertEqual(got[0].achievable_qty, 190)  # cash cap rounded nice, NOT stage-0 cap 1
         self.assertEqual(got[0].stage, 3)
         # Sleep is likewise not blocked by ledger.stage_for alone.
         got_sleep = run_rank(mapping=mapping, latest=latest, one_hour=bucket,

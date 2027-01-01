@@ -80,6 +80,34 @@ Windows VM. No machine-specific paths or secrets belong in this file.
   patient bids. Any slot still empty logs one `still EMPTY` reason
   line per cycle instead of failing silently. Hard cash/exposure/
   limit gates are never violated to fill a slot.
+- **Unattended daily schedule + client-update recovery (2026-12-31)**:
+  launch live with `--unattended` (wrapper currently does this). The
+  daemon runs SLEEP 20:00-06:00 (existing overnight prep then pause),
+  AFK 06:00-10:00, ACTIVE 10:00-16:00, AFK 16:00-20:00 local every day.
+  At 06:00 the scheduled sleep auto-wakes into AFK; manual pause is
+  respected, and a manual wake during SLEEP holds the restored mode
+  until the next boundary. The daemon also monitors the RuneLite client
+  window; if it disappears (close/update), it opens/reuses the Jagex
+  Launcher, OCR-confirms and clicks the yellow Play button, waits for
+  the real RuneLite window (not the splash), rebinds, and if the old
+  Bridge snapshot is stale runs the bounded vision-verified login->GE
+  flow until a fresh trusted Bridge state appears. It never types
+  passwords/2FA, never clears panic/breakers, and retries failures
+  every `client_recovery_retry_s`. Keep Windows unlocked (no display
+  sleep/screensaver/lock) while unattended.
+- **Default world 418 + minimap GE reorientation (2026-12-31)**:
+  relogin OCR-checks the login screen world box and, if needed, opens
+  the world selector, scans pages with the digit-template reader
+  (`flipper/world_switcher.py`) and selects/confirms world 418 (main
+  game; Hardcore fails closed). On an UNKNOWN world view the bot finds
+  the minimap and detects the GE plaza's white octagon wall lines
+  (`flipper/minimap.py`), ignoring moving map icons, then left-clicks
+  the minimap toward the octagon centre (clamped to a safe 100 px
+  radius) to walk there before the existing hover-verified GE search.
+- **Cumulative health-counter rebaseline fix (2026-12-31)**:
+  `_maybe_rebaseline_stable_health` now reads its clock after stamping
+  the observation; previously a one-off `writeFailures` increment could
+  stay permanently untrusted on a real advancing clock.
 - **Technical breakers auto-recover**: after
   `tech_breaker_cooldown_s` (default 10 min) of consecutive cycle
   exceptions, trading resumes automatically once a fresh trusted

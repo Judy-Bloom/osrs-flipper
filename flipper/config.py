@@ -137,7 +137,7 @@ class Config:
     held_inventory_resume_frac: float = 0.9
     min_profit_per_slot_hour_gp: float = 2_000.0  # awake absolute gp/slot-hour floor (2026-12-27)
     min_profit_per_slot_hour_sleep_gp: float = 1_000.0  # sleep floor unchanged
-    min_e_roi_h: float = 0.008  # awake ROI/hour floor (0.80%/h, calibrated 2026-12-26 to measured 0.81% realized baseline; 2.5% margin unchanged)
+    min_e_roi_h: float = 0.008  # awake ROI/hour floor (0.80%/h, calibrated 2026-12-26 to measured 0.81% realized baseline; awake margin floor now 2.0% per §36)
     min_e_roi_h_sleep: float = 0.0025  # sleep ROI/hour floor (unchanged)
     assumed_queue_share: float = 0.10  # uncalibrated: our share of hourly flow
     # Conservative lower bound of inventory cash (observed 7191K stack).
@@ -238,7 +238,7 @@ class Config:
     min_total_volume_sleep: int = 1000
 
     # -- Margin floors --------------------------------------------------
-    min_margin_pct_awake: float = 2.5  # raised 2.0->2.5 (entry-care, 2026-12-24)
+    min_margin_pct_awake: float = 2.0  # 2026-12-30 approved awake margin-floor experiment (was 2.5; see docs/trading-strategy.md §36)
     min_margin_pct_sleep: float = 5.0
     # Falling-high entry guard (strategy.rank): reject when latest high
     # print H is >X% below the chosen bucket's avg_high. 0 disables.
@@ -264,11 +264,11 @@ class Config:
     # -- Queue-share / fill modelling -----------------------------------
     share_join: float = 0.10               # share when joining at last print
     share_penny_awake: float = 0.25        # share when penny-undercutting
-    share_penny_sleep: float = 0.15
+    share_penny_sleep: float = 0.25        # sleep window is sized for a 12h unattended fill
     overhead_h: float = 0.08               # per-cycle handling overhead (h)
     fill_horizon_awake_h: float = 1.0
     fill_horizon_sleep_h: float = 4.0
-    sleep_max_eta_h: float = 8.0
+    sleep_max_eta_h: float = 12.0  # 12h offline window; buy leg may rest up to it
     max_buy_eta_awake_h: float = 4.0
     max_sell_eta_awake_h: float = 4.0
 
@@ -367,6 +367,31 @@ class Config:
     timeseries_recent_h: float = 6.0
     timeseries_min_near_volume: int = 20
 
+    # -- Preferred OSRS world (login world selector) ----------------------
+    # On relogin/startup the login screen world selector is checked and,
+    # if the saved world differs, switched to this world (main game).
+    default_world: int = 418
+    # -- Unattended daily schedule + client-update recovery -----------------
+    # Disabled by default; enable with ``trade --unattended`` (or the
+    # individual --daily-schedule / --client-recovery CLI flags).
+    # Default daily profile (machine local wall clock):
+    #   SLEEP 20:00-06:00 (10h), AFK 06:00-10:00 (4h),
+    #   ACTIVE 10:00-16:00 (6h), AFK 16:00-20:00 (4h).
+    daily_schedule_enabled: bool = False
+    daily_schedule_active_start_hour: int = 10
+    daily_schedule_active_end_hour: int = 16
+    daily_schedule_afk_before_hours: int = 4
+    daily_schedule_afk_after_hours: int = 4
+    client_recovery_enabled: bool = False
+    # Empty = auto-discover Jagex Launcher (env JAGEX_LAUNCHER_PATH,
+    # registry, Program Files). Optional explicit path override.
+    jagex_launcher_path: str = ""
+    client_recovery_poll_s: float = 0.5
+    client_recovery_launcher_wait_s: float = 45.0
+    client_recovery_play_wait_s: float = 30.0
+    client_recovery_window_wait_s: float = 180.0
+    client_recovery_retry_s: float = 60.0
+
     # -- Strategy modes: ACTIVE (awake) / AFK / SLEEP (overnight) ----------
     # ACTIVE keeps the existing adaptive 3s/10s loop and thresholds.
     # AFK emulates an operator checking every 30-60 minutes with a
@@ -403,6 +428,13 @@ class Config:
     sleep_seasonality_cache_ttl_s: float = 1800.0
     sleep_seasonality_min_days: int = 3
     sleep_flow_quantile: float = 0.25        # order qty <= q25 fill distribution
+    # Sleep orders are left unattended for ~12h.  Queue share is larger than
+    # awake join share, a single sleep buy may draw on multiple 4h buy-limit
+    # windows (3 = 12h), and per-item gp cap is sleep-specific (still bounded
+    # by per_item_cap_frac * equity and exposure_frac_sleep).
+    sleep_queue_share: float = 0.25
+    sleep_buy_limit_windows: int = 3
+    sleep_per_item_cap_gp: int = 4_000_000
     # Reject sleep candidates whose current /1h bucket volume on either
     # side exceeds N x that side's seasonal hourly mean (one-off spikes
     # must not drive an overnight order).
@@ -412,11 +444,13 @@ class Config:
     sleep_buy_window_utc_end_h: int = 16
     sleep_sell_window_utc_start_h: int = 16
     sleep_sell_window_utc_end_h: int = 6
-    # Explicit sleep prep: when all 3 slots are occupied, rotate at most
-    # this many eligible resting sell offers (verified cancel+collect)
-    # only when a sleep candidate's projected profit beats the remaining
-    # expected margin of the offer being freed.  0 disables rotation.
-    sleep_prep_max_rotations: int = 1
+    # Explicit sleep prep: rotate at most this many eligible resting
+    # offers (active sells or buys, verified cancel+collect) only when a
+    # sleep candidate's projected profit beats the remaining expected
+    # margin of the offer being freed.  Default 3 lets one prep cycle
+    # replace all three awake-sized offers with sleep-sized orders.
+    # 0 disables rotation.
+    sleep_prep_max_rotations: int = 3
     # While sleep-paused (sleep marker ready + paused marker), the pause
     # loop may relogin if Bridge reports a genuine logout so resting GE
     # offers keep filling; it never trades/collects/re-prices while
@@ -679,6 +713,12 @@ class Config:
             "sleep_seasonality_min_days must be in [1, 30]")
         req(0.0 < float(self.sleep_flow_quantile) <= 1.0,
             "sleep_flow_quantile must be in (0, 1]")
+        req(0.0 < float(self.sleep_queue_share) <= 1.0,
+            "sleep_queue_share must be in (0, 1]")
+        req(1 <= int(self.sleep_buy_limit_windows) <= 6,
+            "sleep_buy_limit_windows must be in [1, 6]")
+        req(int(self.sleep_per_item_cap_gp) > 0,
+            "sleep_per_item_cap_gp must be positive")
         req(float(self.sleep_spike_max_bucket_mult) >= 1.0,
             "sleep_spike_max_bucket_mult must be >= 1.0")
         for _s, _e, _nm in (
@@ -695,6 +735,24 @@ class Config:
             "sleep_prep_max_rotations must be in [0, 3]")
         req(float(self.sleep_relogin_check_interval_s) > 0,
             "sleep_relogin_check_interval_s must be positive")
+        # Preferred world bounds.
+        if not 1 <= int(self.default_world) <= 999:
+            raise ValueError("invalid config: default_world must be 1..999")
+        # Unattended daily schedule + client recovery bounds.
+        from .schedule import DailySchedule
+        DailySchedule(
+            active_start_hour=int(self.daily_schedule_active_start_hour),
+            active_end_hour=int(self.daily_schedule_active_end_hour),
+            afk_before_hours=int(self.daily_schedule_afk_before_hours),
+            afk_after_hours=int(self.daily_schedule_afk_after_hours),
+        )
+        for name in ("client_recovery_poll_s",
+                     "client_recovery_launcher_wait_s",
+                     "client_recovery_play_wait_s",
+                     "client_recovery_window_wait_s",
+                     "client_recovery_retry_s"):
+            req(float(getattr(self, name)) > 0,
+                f"{name} must be positive")
         # AFK mode cadence/profile bounds.
         req(float(self.afk_check_min_s) > 0,
             "afk_check_min_s must be positive")
@@ -837,6 +895,19 @@ class Config:
             math.ceil(self.cash_buffer_frac * equity),
             self.min_cash_buffer_gp,
         ))
+
+    def sleep_buy_limit_capacity(self, remaining, limit) -> int:
+        """Sleep-only unit capacity across the 4h buy-limit windows a
+        single overnight order may rest through.  ``remaining`` is the
+        current-window allowance after reservations; each additional
+        window adds one full ``limit``.  Awake/afk paths never call this
+        (they keep the strict single-window remaining cap)."""
+        lim = int(limit or 0)
+        if lim <= 0:
+            return 0
+        rem = max(0, int(remaining or 0))
+        windows = max(1, int(getattr(self, "sleep_buy_limit_windows", 3) or 1))
+        return rem + (windows - 1) * lim
 
     def save(self, path: Path) -> None:
         path.write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")

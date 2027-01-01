@@ -14,7 +14,7 @@ from test_strategy import make_bucket, make_latest, make_mapping, run_rank  # no
 class EntryCareDefaultsTest(unittest.TestCase):
     def test_defaults(self):
         cfg = Config()
-        self.assertEqual(cfg.min_margin_pct_awake, 2.5)
+        self.assertEqual(cfg.min_margin_pct_awake, 2.0)
         self.assertEqual(cfg.per_item_cap_gp, 1_000_000)
         self.assertEqual(cfg.per_item_cap_frac, 0.25)
         # max_item_price is the unrelated unit-price filter: unchanged.

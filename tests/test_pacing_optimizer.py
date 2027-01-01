@@ -110,6 +110,21 @@ class BurstDigitsTests(unittest.TestCase):
         c = _bare_controller()
         with self.assertRaises(ValueError):
             c.type_digits("12a")
+        with self.assertRaises(ValueError):
+            c.type_digits("k")
+        with self.assertRaises(ValueError):
+            c.type_digits("1k2")
+
+    def test_type_digits_accepts_trailing_k_suffix(self):
+        c = _bare_controller()
+        c._resolve_char = lambda ch: (
+            0x4B if ch == "k" else 0x30 + int(ch), False)
+        c.type_digits("13k", 0.10)
+        flat = [e for call in c.user32.calls for e in call]
+        downs = [vk for vk, f in flat if f == 0]
+        ups = [vk for vk, f in flat if f == 0x0002]
+        self.assertEqual(downs, [0x31, 0x33, 0x4B])
+        self.assertEqual(ups, downs)
 
 
 # --------------------------------------------------------------------------
