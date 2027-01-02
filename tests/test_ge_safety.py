@@ -1261,6 +1261,73 @@ class BuySellFlowTests(GeSafetyBase):
         self.assertIn(SLOT_SELL_ICONS[0], client.input.clicks)
         self.assertIn(CONFIRM_BTN, client.input.clicks)
 
+    def _direct_sell_client(self, empty_slots, extra_offers=None):
+        client = self.make_client(live=True)
+        state_box = {"state": State.GE_OPEN}
+        client.detect = lambda frame: (state_box["state"], {})
+        client.find_empty_slots = lambda frame: list(empty_slots)
+        client._set_qty_price = lambda q, p: True
+        client.verify_setup_icon = lambda frame, icon: (True, "ok")
+        client.verify_setup_entry = lambda frame, q, p, **kw: (True, "ok")
+        client.verify_setup_total = lambda frame, q, p, **kw: (True, "ok")
+        inv = {"5": {"slot": 5, "id": ITEM, "name": "Bones",
+                     "quantity": 10, "price": 50},
+               "27": {"slot": 27, "id": 995, "name": "Coins",
+                      "quantity": 1000, "price": 1}}
+        offers = {}
+        if extra_offers:
+            offers.update(extra_offers)
+        bstate = bridge_state(inv_items=inv, offers=offers)
+        client.bridge_reader = lambda: bstate
+
+        def on_click(x, y):
+            if (x, y) == SLOT_SELL_ICONS[0]:
+                state_box["state"] = State.GE_SETUP
+            elif (x, y) == client.inventory_cell(5):
+                state_box["state"] = State.GE_SETUP_READY
+            elif (x, y) == CONFIRM_BTN:
+                state_box["state"] = State.GE_OPEN
+                bstate["grandExchange"]["offers"]["0"] = {
+                    **buying_offer(0, qty=10, price=50, placed=777),
+                    "state": "SELLING"}
+        client.input.on_click = on_click
+        return client
+
+    def test_sell_direct_item_click_when_sole_empty_slot_confirmed(self):
+        occ = {1: buying_offer(1, item_id=999, price=10, qty=5),
+               2: buying_offer(2, item_id=998, price=10, qty=5)}
+        client = self._direct_sell_client([0], extra_offers=occ)
+        result = client.setup_sell_offer(
+            5, 10, 50, slot_index=0, confirm=True, item_id=ITEM,
+            direct=False, icon_file="Bones.png", direct_if_single_empty=True)
+        self.assertIs(result, State.GE_OPEN)
+        self.assertEqual(client.last_confirmed_offer_slot, 0)
+        self.assertNotIn(SLOT_SELL_ICONS[0], client.input.clicks)
+        self.assertIn(client.inventory_cell(5), client.input.clicks)
+        self.assertIn(CONFIRM_BTN, client.input.clicks)
+
+    def test_sell_direct_falls_back_with_two_empty_slots(self):
+        occ = {2: buying_offer(2, item_id=998, price=10, qty=5)}
+        client = self._direct_sell_client([0, 1], extra_offers=occ)
+        result = client.setup_sell_offer(
+            5, 10, 50, slot_index=0, confirm=True, item_id=ITEM,
+            direct=False, icon_file="Bones.png", direct_if_single_empty=True)
+        self.assertIs(result, State.GE_OPEN)
+        self.assertIn(SLOT_SELL_ICONS[0], client.input.clicks)
+        self.assertIn(client.inventory_cell(5), client.input.clicks)
+
+    def test_sell_direct_falls_back_when_bridge_has_other_empty_slot(self):
+        # Vision missed a second empty slot; Bridge says slot 1 is empty
+        # too, so direct click could land in the wrong slot -> explicit
+        # slot sell icon path is used.
+        occ = {2: buying_offer(2, item_id=998, price=10, qty=5)}
+        client = self._direct_sell_client([0], extra_offers=occ)
+        result = client.setup_sell_offer(
+            5, 10, 50, slot_index=0, confirm=True, item_id=ITEM,
+            direct=False, icon_file="Bones.png", direct_if_single_empty=True)
+        self.assertIs(result, State.GE_OPEN)
+        self.assertIn(SLOT_SELL_ICONS[0], client.input.clicks)
+
 
 class EditTests(GeSafetyBase):
     def test_live_edit_refused_without_allow_live_no_clicks(self):

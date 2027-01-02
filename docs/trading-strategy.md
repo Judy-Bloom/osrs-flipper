@@ -1047,7 +1047,12 @@ actions do read-only screen captures for polling and leave the cursor alone.
    reported only after post-Confirm Bridge verification of exact
    item/side/price/qty. Sell legs use a specific slot with `direct=False`
    and only the reconciled bot fill/lot quantity (never the whole possibly
-   merged inventory stack). Executions come from incremental Bridge `fill`
+   merged inventory stack). (2027-01-02: when vision AND fresh trusted
+   Bridge both confirm the requested slot is the ONLY empty usable F2P
+   slot, live Confirm skips the slot sell icon and clicks the inventory
+   item directly from GE_OPEN - the game is forced into that exact slot;
+   with multiple empty slots/ambiguity it still clicks the slot sell icon
+   for explicit slot attribution.) Executions come from incremental Bridge `fill`
    events (`qty`, `gp`, actual `t`) ingested idempotently (§8.6); startup
    reconciles Bridge board + cursor-based Bridge event ingestion + SQLite
    before any buy.

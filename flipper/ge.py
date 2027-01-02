@@ -7849,7 +7849,8 @@ class GEClient:
                          sell_all: bool = True,
                          icon_file: str | None = None,
                          mode: str = "awake",
-                         item_name: str | None = None) -> State:
+                         item_name: str | None = None,
+                         direct_if_single_empty: bool = False) -> State:
         """Drive: slot sell icon -> setup -> click inventory item
         (direct=False, the default, so the requested slot is the slot
         used), or (direct=True, non-live only) click the inventory item
@@ -7859,7 +7860,15 @@ class GEClient:
         stack at inventory_index with id==item_id and quantity>=qty
         (sell_all only when stack qty == quantity), setup icon/qty/
         price/total verification, and post-Confirm Bridge verification
-        in the requested slot."""
+        in the requested slot.
+
+        When ``direct_if_single_empty=True`` (live Confirm), the game's
+        direct inventory-item click is used to skip the slot sell icon
+        ONLY when vision AND fresh trusted Bridge both confirm that
+        ``slot_index`` is the sole empty usable F2P slot (so the game is
+        forced to place the offer in that exact slot). With multiple
+        empty slots or any ambiguity it falls back to the explicit
+        slot sell icon path."""
         assert self.capture
         self._check_usable_slot(slot_index)
         if not self._is_strict_int(quantity) or not self._is_strict_int(price) \
@@ -7922,7 +7931,42 @@ class GEClient:
                         allowed = True
             if not allowed:
                 return self._refuse_setup("slot_not_empty")
-        if not direct:
+        direct_from_ge = False
+        if (not direct and direct_if_single_empty and live and confirm
+                and empty == {slot_index}):
+            # Direct inventory-item click from GE_OPEN lets the game pick
+            # the free slot. Only safe when slot_index is provably the
+            # ONLY empty usable F2P slot in both vision and fresh trusted
+            # Bridge, so the game has no other slot to choose.
+            _bstate, _berr = self._trusted_bridge()
+            if not _berr and isinstance(_bstate, dict):
+                try:
+                    _offers = self._bridge_offers(_bstate)
+                    _slot_ok = self._bridge_slot_is_empty(_bstate, slot_index)[0]
+                    _others_occupied = True
+                    for _s in (0, 1, 2):
+                        if _s == slot_index:
+                            continue
+                        _o = _offers.get(_s)
+                        if not isinstance(_o, dict) \
+                                or _o.get("seenThisSession") is False \
+                                or self._bridge_slot_is_empty(_bstate, _s)[0]:
+                            _others_occupied = False
+                            break
+                        _ost = str(_o.get("state") or "").upper()
+                        _oid = _o.get("itemId", _o.get("item_id", _o.get("id")))
+                        if _ost in ("", "EMPTY") or _oid is None:
+                            _others_occupied = False
+                            break
+                    direct_from_ge = bool(_slot_ok and _others_occupied)
+                except Exception:
+                    direct_from_ge = False
+            if direct_from_ge:
+                self._ui_event(
+                    "FLOW",
+                    f"sell direct item click inv={inventory_index} "
+                    f"slot={slot_index} (sole empty slot, vision+Bridge)")
+        if not direct and not direct_from_ge:
             self.click_frame(*SLOT_SELL_ICONS[slot_index])
             state = self.wait_for_state(State.GE_SETUP)
             if state is not State.GE_SETUP:

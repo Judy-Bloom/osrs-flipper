@@ -7745,7 +7745,7 @@ class Supervisor:
                     "setup_sell_offer", entry_slot, int(qty), int(price),
                     slot_index=ge_slot, confirm=True, item_id=item_id,
                     direct=False, sell_all=sell_all, icon_file=icon, mode=self.mode,
-                    item_name=item_name)
+                    item_name=item_name, direct_if_single_empty=True)
             except (RuntimeError, ValueError) as e:
                 # Pre-click refusal (e.g. foreground verify): nothing was
                 # sent.  Return cleanly with NO sell-skip cooldown and NO
