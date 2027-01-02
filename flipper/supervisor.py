@@ -2266,7 +2266,8 @@ class Supervisor:
             except Exception:
                 return False
         try:
-            from .capture import find_window_info, window_info
+            from .capture import (find_window_info, is_client_window_info,
+                                  window_info)
             title = str(getattr(self.cfg, "window_title_contains", "RuneLite")
                         or "RuneLite")
             client = getattr(self, "client", None)
@@ -2275,8 +2276,7 @@ class Supervisor:
                 info = window_info(bound)
                 if info is None:
                     return False
-                low = str(info.title or "").lower()
-                if title.lower() not in low or "launcher" in low:
+                if not is_client_window_info(info, title):
                     return False
                 if info.rect[2] < 400 or info.rect[3] < 300:
                     return False

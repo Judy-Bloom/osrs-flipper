@@ -389,8 +389,9 @@ class CaptureTests(unittest.TestCase):
         fake.titles[OTHER] = "RuneLite Launcher"
         fake.rects[OTHER] = (100, 100, 350, 480)
         fake.enum_hwnds = [OTHER, HWND]
+        # Strict RuneLite matching ignores the Launcher window entirely.
         self.assertEqual(find_window_info("RuneLite", user32=fake).title,
-                         "RuneLite Launcher")
+                         "RuneLite - test user")
         info = find_window_info(
             "RuneLite", user32=fake,
             exclude_title_substrings=("launcher", "splash"),
@@ -401,6 +402,39 @@ class CaptureTests(unittest.TestCase):
         self.assertIsNone(find_window_info(
             "RuneLite", user32=fake,
             exclude_title_substrings=("RuneLite", "launcher")))
+
+    def test_browser_title_mentioning_runelite_is_not_the_client(self):
+        fake = FakeUser32()
+        fake.titles[HWND] = "RuneLite - test user"
+        fake.classes[HWND] = "SunAwtFrame"
+        fake.rects[HWND] = (10, 10, 1435, 949)
+        fake.titles[OTHER] = (
+            "pricecheckgg/pricecheck-runelite-plugin: The PriceCheck "
+            "flipping plugin - Mozilla Firefox")
+        fake.classes[OTHER] = "MozillaWindowClass"
+        fake.rects[OTHER] = (0, 0, 2000, 1800)  # larger than RuneLite
+        fake.enum_hwnds = [OTHER, HWND]
+        info = find_window_info(
+            "RuneLite", user32=fake,
+            exclude_title_substrings=("launcher", "splash"),
+            min_size=(400, 300), prefer_largest=True)
+        self.assertIsNotNone(info)
+        self.assertEqual(info.hwnd, HWND)
+        self.assertEqual(info.class_name, "SunAwtFrame")
+        # Even a prefix-matching page in a browser class is rejected.
+        fake.titles[OTHER] = "RuneLite - plugin docs - Mozilla Firefox"
+        info2 = find_window_info(
+            "RuneLite", user32=fake,
+            exclude_title_substrings=("launcher", "splash"),
+            min_size=(400, 300), prefer_largest=True)
+        self.assertIsNotNone(info2)
+        self.assertEqual(info2.hwnd, HWND)
+        # Only the browser-like window present -> no RuneLite client.
+        fake.titles[HWND] = "Something else"
+        self.assertIsNone(find_window_info(
+            "RuneLite", user32=fake,
+            exclude_title_substrings=("launcher", "splash"),
+            min_size=(400, 300), prefer_largest=True))
 
     def test_bound_capture_follows_move_and_pins_expected_size(self):
         fake = FakeUser32()

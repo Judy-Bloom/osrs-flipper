@@ -661,6 +661,22 @@ class GEClient:
         except Exception:
             info = None
         if info is not None:
+            try:
+                from .capture import is_client_window_info
+                if not is_client_window_info(
+                        info, getattr(self.cfg, "window_title_contains",
+                                      "RuneLite")):
+                    print(f"Refusing non-RuneLite window: {getattr(info, 'title', '')!r} "
+                          f"(class={getattr(info, 'class_name', '')!r})")
+                    info = None
+                    self.hwnd = None
+                    self.window_pid = None
+                    self.window_class = None
+                    self.window_info = None
+                    self.window_title = ""
+            except Exception:
+                pass
+        if info is not None:
             _prev_pid = getattr(self, "window_pid", None)
             self.hwnd = info.hwnd
             self.window_pid = info.pid

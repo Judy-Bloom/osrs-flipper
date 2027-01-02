@@ -307,6 +307,48 @@ def linux_client_rect(wid, x11_native=None, runner=None, which=None):
     return None
 
 
+_RUNELITE_TITLE_NEEDLES = ("runelite", "runelite.exe")
+
+
+def _is_runelite_title_needle(title_contains) -> bool:
+    return str(title_contains or "").strip().lower() in _RUNELITE_TITLE_NEEDLES
+
+
+def is_client_window_title(title, title_contains: str = "RuneLite") -> bool:
+    """True if *title* is a real RuneLite client title (not a web page
+    whose title merely mentions RuneLite, e.g. a browser tab titled
+    '...pricecheck-runelite-plugin...').
+
+    For the default RuneLite needle only exact 'RuneLite' or titles
+    starting 'RuneLite - ' / 'RuneLite (' match (case-insensitive).
+    Custom configured needles keep the legacy substring behavior.
+    """
+    title_s = str(title or "").strip()
+    needle = str(title_contains or "").strip()
+    if not title_s or not needle:
+        return False
+    low = title_s.lower()
+    nlow = needle.lower()
+    if _is_runelite_title_needle(needle):
+        return (low == "runelite" or low.startswith("runelite - ")
+                or low.startswith("runelite ("))
+    return nlow in low
+
+
+def is_client_window_info(info, title_contains: str = "RuneLite") -> bool:
+    """True if WindowInfo matches the RuneLite client (strict title and,
+    when reported, SunAwtFrame class for the default RuneLite needle)."""
+    if info is None:
+        return False
+    if not is_client_window_title(getattr(info, "title", ""), title_contains):
+        return False
+    if _is_runelite_title_needle(title_contains):
+        cls = str(getattr(info, "class_name", "") or "")
+        if cls and cls != "SunAwtFrame":
+            return False
+    return True
+
+
 def find_window_info_linux(title_contains: str, x11_native=None, runner=None,
                            which=None, *, exclude_title_substrings=None,
                            min_size=None) -> WindowInfo | None:
@@ -316,7 +358,7 @@ def find_window_info_linux(title_contains: str, x11_native=None, runner=None,
                 if str(s)]
     for wid in linux_window_ids(title_contains, runner=runner, which=which):
         title = linux_window_title(wid, runner=runner, which=which) or ""
-        if title_contains and title_contains.lower() not in title.lower():
+        if not is_client_window_title(title, title_contains):
             continue
         low = title.lower()
         if any(s in low for s in excludes):
@@ -367,10 +409,17 @@ def find_window_info(title_contains: str, user32=None, _platform=None,
         except Exception:
             return True
         title = _window_title(hwnd, user32)
-        if not title or title_contains.lower() not in title.lower():
+        if not is_client_window_title(title, title_contains):
             return True
         low = title.lower()
         if any(s in low for s in excludes):
+            return True
+        cls = _window_class(hwnd, user32)
+        if (_is_runelite_title_needle(title_contains)
+                and cls != "SunAwtFrame"):
+            # A browser/web page title can also start with "RuneLite -"
+            # (e.g. a tab about a RuneLite plugin); the real client is
+            # the Java AWT frame class.
             return True
         rect = get_window_rect(hwnd, user32=user32)
         if rect is not None and rect[2] > 50 and rect[3] > 50:
@@ -381,7 +430,7 @@ def find_window_info(title_contains: str, user32=None, _platform=None,
             info = WindowInfo(
                 hwnd=hwnd, rect=rect, title=title,
                 pid=_window_pid(hwnd, user32),
-                class_name=_window_class(hwnd, user32))
+                class_name=cls)
             found.append(info)
             if not prefer_largest:
                 return False

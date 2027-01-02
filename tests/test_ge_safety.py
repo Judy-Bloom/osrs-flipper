@@ -610,6 +610,19 @@ class WindowBindingTests(GeSafetyBase):
         self.assertIsNotNone(client.input.guard)
         self.assertIsNotNone(client.input.bounds_provider)
 
+    def test_open_refuses_browser_window_mentioning_runelite(self):
+        client = self.make_client(live=True)
+        client.capture = None
+        info = SimpleNamespace(
+            hwnd=9999, rect=(0, 0, 1388, 1750),
+            title="pricecheckgg/pricecheck-runelite-plugin: Firefox",
+            pid=77, class_name="MozillaWindowClass",
+            size=(1388, 1750))
+        with patch("flipper.ge.find_window_info", return_value=info):
+            self.assertFalse(client.open())
+        self.assertIsNone(client.hwnd)
+        self.assertIsNone(client.input.bound)
+
     def test_live_frame_accepts_nonreference_bound_size(self):
         # Window size/position are not hardcoded: a window bound at a
         # non-reference size (e.g. 1859x949) with a matching frame passes.
