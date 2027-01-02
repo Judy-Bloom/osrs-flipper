@@ -2456,6 +2456,35 @@ class GEClient:
             raise ValueError(f"result index {index} beyond visible rows")
         return (SEARCH_RESULT_X[col], SEARCH_RESULT_Y[row])
 
+    def _pick_search_result(self, selected_idx: int, via: str,
+                            expected_name: str | None = None,
+                            allow_enter: bool = True) -> str:
+        """Select the visually verified search result.
+
+        Native OSRS GE search (27 Feb 2015 update) selects the FIRST
+        result when Enter is pressed in the search-item-by-name prompt.
+        When the verified target is cell 0 and the input exposes
+        ``press_enter``, use that keyboard shortcut instead of a mouse
+        click; every later item/setup/Confirm gate is unchanged. Other
+        cells (or inputs without press_enter) still click their cell.
+        Returns "enter" or "click".
+        """
+        cx, cy = self.search_result_cell(selected_idx)
+        press_enter = getattr(self.input, "press_enter", None)
+        if allow_enter and selected_idx == 0 and callable(press_enter):
+            self._ui_event(
+                "SEARCH_PICK",
+                f"via={via} cell=0 key=ENTER first_result",
+                expected=expected_name)
+            press_enter()
+            return "enter"
+        self._ui_event(
+            "SEARCH_PICK",
+            f"via={via} cell={selected_idx} xy=({cx},{cy})",
+            expected=expected_name)
+        self.click_frame(cx, cy)
+        return "click"
+
     def slot_region(self, slot_index: int) -> tuple[int, int, int, int]:
         """(x1,y1,x2,y2) of the buy/sell icon boxes for a slot. F2P note:
         slots 3,6,7 render greyed/locked (observed 2026-12-23) - only
@@ -7207,12 +7236,15 @@ class GEClient:
                         icon_file: str | None = None,
                         mode: str = "awake") -> State:
         """Drive: GE slots -> buy icon -> search item -> pick result ->
-        enter qty/price -> (optionally) Confirm. Live Confirm (confirm
-        and not dry-run) is gated by icon + qty/price/total verification
-        and pre_buy_confirm_check immediately before the click, then
-        verified against fresh Bridge after reaching GE_OPEN; on any
-        mismatch the result is UNKNOWN with last_confirmed_offer_slot
-        left None (callers must not treat GE_OPEN alone as placed)."""
+        enter qty/price -> (optionally) Confirm. A visually verified first
+        search result is selected with the native Enter shortcut instead
+        of a mouse click (other results still click their cell). Live
+        Confirm (confirm and not dry-run) is gated by icon + qty/price/
+        total verification and pre_buy_confirm_check immediately before
+        the click, then verified against fresh Bridge after reaching
+        GE_OPEN; on any mismatch the result is UNKNOWN with
+        last_confirmed_offer_slot left None (callers must not treat
+        GE_OPEN alone as placed)."""
         assert self.capture
         self._check_usable_slot(slot_index)
         if not self._is_strict_int(quantity) or not self._is_strict_int(price) \
@@ -7613,9 +7645,9 @@ class GEClient:
                 if selected_idx is not None:
                     cx, cy = self.search_result_cell(selected_idx)
                     log.debug("icon shortlist %s -> cell %s at %s", shortlist2, selected_idx, (cx, cy))
-                    self._ui_event("SEARCH_PICK", f"via=icon_shortlist cell={selected_idx} xy=({cx},{cy})",
-                                   expected=expected_name if live and confirm else item_name)
-                    self.click_frame(cx, cy)
+                    self._pick_search_result(
+                        selected_idx, "icon_shortlist",
+                        expected_name if live and confirm else item_name)
                     clicked = True
             elif confirm and not shortlist1 and not shortlist2:
                 # Icon shortlist empty (e.g. template scored below
@@ -7652,9 +7684,8 @@ class GEClient:
                     selected_idx = label_all1[0]
                     cx, cy = self.search_result_cell(selected_idx)
                     log.debug("icon shortlist empty; unique exact OCR label match on cell %s at %s for %r", selected_idx, (cx, cy), expected_name)
-                    self._ui_event("SEARCH_PICK", f"via=ocr_label cell={selected_idx} xy=({cx},{cy})",
-                                   expected=expected_name)
-                    self.click_frame(cx, cy)
+                    self._pick_search_result(selected_idx, "ocr_label",
+                                             expected_name)
                     clicked = True
                 else:
                     print(f"  !! icon {icon_file} not found/agreeing in results - aborting (fail-closed for confirm)")
@@ -7684,8 +7715,9 @@ class GEClient:
             self.save_failure("buy_confirm_without_icon", item_name)
             return self._refuse_setup("confirm_without_icon")
         if not clicked:
-            cx, cy = self.search_result_cell(result_index)
-            self.click_frame(cx, cy)
+            # Unverified fallback: mouse only (never blind-Enter result 0).
+            self._pick_search_result(result_index, "fallback_index",
+                                     item_name, allow_enter=False)
         state = self.wait_for_state(State.GE_SETUP_READY)
         if state is not State.GE_SETUP_READY:
             self.save_failure("buy_setup_ready_never_appeared", state.value)

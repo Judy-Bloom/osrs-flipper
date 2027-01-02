@@ -3000,3 +3000,32 @@ Offline-tested in `tests/test_pacing_optimizer.py` and
   `reserve_slots` argument remains for tests/internal callers. This
   prevents an empty slot with sellable inventory sitting idle while other
   slots trade, especially across AFK waits.
+
+## 45. 2027-01-02 - GE keyboard shortcuts investigation + tests
+
+- **Native OSRS keyboard shortcuts (no plugin required):** the official
+  2015-02-27 GE tweak makes Enter in the search-item-by-name prompt choose
+  the first result; qty/price prompts accept Backspace/digits/Enter (already
+  used by `_set_qty_price`); Escape dismisses an active entry prompt. OSRS
+  has no native shortcut to open the GE, pick a slot, select a non-first
+  search result, open the `...` qty/price prompt, Confirm, abort, or collect.
+- **Official RuneLite core plugins:** Grand Exchange (Alt+Left-click lookup,
+  fuzzy search, totals/limits/notifications) and Key Remapping
+  (F-keys/camera/Space/Escape; no GE action remap) do not add GE navigation
+  or Confirm/collect hotkeys. Current profile keeps `geSearchMode=DEFAULT`.
+- **Implemented:** `setup_buy_offer` selects a visually verified first
+  search result (cell 0) with `InputController.press_enter()` instead of a
+  mouse click. Non-first results still click their cell; unverified fallback
+  result_index paths never blind-Enter cell 0. All icon/entry/total/name/
+  Bridge pre-Confirm and post-Confirm gates are unchanged. The existing
+  keyboard qty/price path uses only the two `...` prompt-open clicks.
+- **Tests:** `tests/test_ge_keyboard_shortcuts.py` (Enter selects first
+  result with Confirm gates, non-first click fallback, legacy input without
+  press_enter, icon-mismatch refusal after Enter, unverified fallback never
+  Enters, qty/price entry click/keyboard counts, InputController press_enter
+  foreground/Ctrl-Alt/dry-run/panic-release/Linux keysym).
+- **Non-official plugin note:** Flipping Utilities (offer-editor hotkeys
+  for wiki/last/limit/cashstack presets + chat shortcuts) is the main
+  non-official candidate but has NOT been installed/used; requires explicit
+  operator confirmation. Its overlays/charts would need disabling so GE
+  frames stay standard.
